@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import re
 import signal
 import sys
 import time
@@ -32,6 +33,7 @@ from config import AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES, AGENT_QUEUE_WOR
 from backend.agent_runtime import context as _ctx
 from backend.agent_runtime import llm_loop as _loop
 from backend.agent_runtime import summarizer as _sum
+from backend.agent_runtime import session_tools as _session_tools
 from backend.agent_runtime.concurrency import ConcurrencyManager
 from backend.agent_state import AgentState
 from backend.channels.registry import channel_manager
@@ -53,6 +55,77 @@ _LOGS_DIR = os.path.join(_BASE_DIR, 'logs')
 
 _logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Deferred chatlog echoes (tool-batch ordering guard)
+# ---------------------------------------------------------------------------
+# Some tools echo a user-visible assistant message into the chatlog while they
+# run: send_file records the attachment note, and send_channel_message-style
+# tools do the same. Those writes happen *inside* an open tool batch, so the
+# echoing `final` row used to land between the assistant `tool_call` row and the
+# `tool_output` row it belongs to. History reconstruction then produced
+#
+#     assistant(tool_calls=[A,B]) , assistant(text) , tool(A) , ...
+#
+# which the provider (and validate_tool_pairs) rejects as out-of-order. Because
+# the row order is persisted, the defect stuck for every later turn.
+#
+# The loop now marks the batch (begin/end) and the echo is queued here instead;
+# end_tool_batch() flushes the queue after the batch's tool_output rows, so the
+# transcript and the provider payload always agree on "results first, prose
+# after". State is module-level (keyed by agent/session) because parallel tool
+# execution runs on worker threads.
+_ECHO_LOCK = threading.Lock()
+_ECHO_OPEN: set = set()
+_ECHO_PENDING: Dict[tuple, List[Dict[str, Any]]] = {}
+
+
+def _echo_key(agent_id: str, session_id: str) -> tuple:
+    return (agent_id, session_id)
+
+
+def begin_tool_batch(agent_id: str, session_id: str) -> None:
+    """Mark a tool batch as open for this session.
+
+    Batches never nest, so this is idempotent rather than counting: if a batch
+    was left open by an aborted turn, the next begin repairs the state. Any
+    echoes still queued from that aborted batch are flushed by the next
+    end_tool_batch(), i.e. after a real batch's tool_output rows.
+    """
+    with _ECHO_LOCK:
+        _ECHO_OPEN.add(_echo_key(agent_id, session_id))
+
+
+def end_tool_batch(agent_id: str, session_id: str) -> int:
+    """Close a tool batch and append any echoes deferred while it was open."""
+    key = _echo_key(agent_id, session_id)
+    with _ECHO_LOCK:
+        _ECHO_OPEN.discard(key)
+        pending = _ECHO_PENDING.pop(key, [])
+    if not pending:
+        return 0
+    log = chatlog_manager.get(agent_id, session_id)
+    for entry in pending:
+        log.append(entry)
+    return len(pending)
+
+
+def append_or_defer_chatlog_echo(agent_id: str, session_id: str,
+                                 entry: Dict[str, Any]) -> None:
+    """Append an assistant chatlog echo, or defer it until the batch closes."""
+    key = _echo_key(agent_id, session_id)
+    with _ECHO_LOCK:
+        if key in _ECHO_OPEN:
+            _ECHO_PENDING.setdefault(key, []).append(entry)
+            return
+        # Outside a batch: also drain anything stranded by an aborted batch so
+        # the row is never lost, even if no later end_tool_batch() runs.
+        stale = _ECHO_PENDING.pop(key, [])
+    log = chatlog_manager.get(agent_id, session_id)
+    for pending_entry in stale:
+        log.append(pending_entry)
+    log.append(entry)
+
+
 # Image-embed detection for external channels (web renders these fine; chat
 # clients like WhatsApp/Telegram/Discord do not). Used by the final-message
 # safety net in AgentRuntime._strip_media_embeds().
@@ -63,8 +136,14 @@ _ATTACHMENT_URL_RE = re.compile(r'^/api/attachments/(\d+)(?:/view)?$')
 
 
 def _append_attachment_context(content: str, attachment_infos, attachment_info,
-                               agent: dict, has_describe_image: bool) -> str:
-    """Append context notes for plural attachments with a legacy singular fallback."""
+                               agent: dict, has_describe_image: bool,
+                               native_image: bool = False) -> str:
+    """Append context notes for plural attachments with a legacy singular fallback.
+
+    ``native_image`` mirrors ``context.build_attachment_note()``: when the image
+    is delivered to the model natively, both paths omit the ``describe_image``
+    hint so the note never contradicts the request.
+    """
     if not isinstance(attachment_infos, list):
         attachment_infos = []
     attachment_infos = [info for info in attachment_infos if isinstance(info, dict)]
@@ -89,12 +168,31 @@ def _append_attachment_context(content: str, attachment_infos, attachment_info,
             sz = f"{sb} B"
         label = f"Attachment #{index}" if len(attachment_infos) > 1 else "Attachment"
         note = f"\n\n[{label}: {fn} ({mt}, {sz})]\nFile path: {fp}"
-        if is_img and has_describe_image:
-            note += "\nUse the `describe_image` tool to view and analyze this image."
+        if is_img:
+            note += _ctx.image_tool_hint(has_describe_image, native_image)
         if is_audio and agent.get('audio_enabled'):
             note += "\nUse the `transcribe_audio` tool to listen to this audio."
+        if mt and mt.startswith('video/') and has_describe_image:
+            note += _ctx.VIDEO_DESCRIBE_HINT
         notes.append(note)
     return content.rstrip() + ''.join(notes) if notes else content
+
+
+def _injected_user_content(text: str, meta: dict, agent: dict, db_agent_id: str) -> str:
+    """Model-visible content for a mid-loop injected user message, including
+    attachment notes (mirrors what a fresh turn renders via _apply_multimodal)."""
+    infos = _ctx.attachment_infos_from_metadata(meta)
+    if not infos:
+        return text
+    has_describe_image = (
+        'describe_image' in db.get_agent_tools(db_agent_id)
+        or bool(agent.get('vision_enabled', 1))
+    )
+    return text.rstrip() + _ctx.build_attachment_notes(
+        infos,
+        has_describe_image=has_describe_image,
+        audio_enabled=bool(agent.get('audio_enabled')),
+    )
 
 
 # --- Configuration constants ---
@@ -145,6 +243,75 @@ def _apply_restart_origin_guard(agent_context: dict, assigned_tool_ids: list,
     ]
     agent_context['assigned_tool_ids'] = assigned_tool_ids
     return assigned_tool_ids, tools
+
+
+LEND_TOOLS_MAX = _session_tools.MAX_LENT
+
+
+def _apply_lent_tools(agent_context: dict, assigned_tool_ids: list,
+                      tools: list, metadata: dict,
+                      session_id: str = None, agent_id: str = None) -> tuple:
+    """Add the tools an in-platform sender lends, and no other.
+
+    Two sources are merged, both validated by ``session_tools`` (the tool must
+    be the lending plugin's own, that plugin must be enabled, its backend must
+    exist, and no core tool may be shadowed):
+
+    * ``metadata['lend_tools']`` — the tools a plugin lends with the message it
+      sends. They are advertised and authorized for the turn that answers it.
+    * the grants of ``session_id`` — the same tools, remembered for as long as
+      that inter-agent conversation lives, so the agent can keep using them in
+      its next turns without being assigned anything.
+
+    Neither ever enters the agent's assignments, and neither is written by the
+    agent itself: the metadata is built by the core, and a grant needs an
+    inter-agent session to exist at all.
+
+    A lending problem must never be able to kill a turn: anything that goes
+    wrong here is logged and the turn continues without lent tools.
+    """
+    try:
+        seen = {t.get('function', {}).get('name') for t in tools}
+        lent_ids = list(assigned_tool_ids)
+        added = False
+
+        def add(owner: str, tool_ids) -> None:
+            nonlocal added
+            for tool_id, fn in _session_tools.lent_tool_defs(owner, tool_ids):
+                name = fn.get('name')
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                tools.append({'type': 'function', 'function': fn})
+                if tool_id not in lent_ids:
+                    lent_ids.append(tool_id)
+                added = True
+
+        meta = metadata if isinstance(metadata, dict) else {}
+        owner = str(meta.get('lend_tools_from') or '').strip()
+        wanted = meta.get('lend_tools')
+        if owner and isinstance(wanted, (list, tuple)) and wanted:
+            add(owner, list(wanted)[:LEND_TOOLS_MAX])
+            if session_id and agent_id:            # keep them for the rest of the conversation
+                _session_tools.grant(session_id, agent_id, owner,
+                                     list(wanted)[:LEND_TOOLS_MAX],
+                                     granted_by=meta.get('from_agent_id'))
+
+        if session_id and agent_id:                # tools lent earlier in this session
+            by_owner: Dict[str, List[str]] = {}
+            for row in _session_tools.grants_for(session_id, agent_id):
+                by_owner.setdefault(str(row.get('owner') or ''), []).append(str(row.get('tool_id') or ''))
+            for grant_owner, ids in by_owner.items():
+                if grant_owner:
+                    add(grant_owner, [i for i in ids if i])
+
+        if added:
+            agent_context['assigned_tool_ids'] = lent_ids
+        return lent_ids, tools
+    except Exception:
+        _logger.warning('Lent tools ignored for this turn (session=%s, agent=%s)',
+                        session_id, agent_id, exc_info=True)
+        return assigned_tool_ids, tools
 
 
 def _should_wrap_user_message(agent: dict) -> bool:
@@ -602,6 +769,12 @@ class _ShutdownManager:
         self._signal_registered = False
 
 
+def _session_memory_blocked(session_id) -> bool:
+    """True for a session flagged not to be remembered (``notify_agent(save_memory=False)``)."""
+    from backend.ephemeral_sessions import is_memory_blocked
+    return is_memory_blocked(session_id or '')
+
+
 class AgentRuntime:
     # State containers — reduce class-level attributes from 23 to 5
     _session_store = _SessionStore()
@@ -637,20 +810,22 @@ class AgentRuntime:
         #  being registered once but workers being tracked per-instance)
         # We don't hold a class-level workers list here — instances call
         # _join_workers() themselves. The executor is shared, so we shut it down.
-        _logger.info("Stopping detached background jobs...")
-        try:
-            from backend.agent_runtime.background_jobs import background_jobs
-            from backend.tools.lib.exec_backend import registry
-            for job in list(background_jobs._jobs.values()):
-                if job.status != "running":
-                    continue
-                backend = registry.get_backend(job.session_id, {})
-                background_jobs.stop_for_session(
-                    job.session_id,
-                    lambda script, backend=backend: backend.run_bash(script, 15, {}),
-                )
-        except Exception:
-            _logger.exception("Failed to stop detached background jobs")
+        from backend.restart import restarting
+        if restarting.is_set():
+            _logger.info("Restarting — leaving detached background jobs running")
+        else:
+            _logger.info("Stopping detached background jobs...")
+            try:
+                from backend.agent_runtime.background_jobs import background_jobs
+                from backend.tools.lib.exec_backend import registry
+                for job in background_jobs.all_running():
+                    backend = registry.get_backend(job.session_id, {})
+                    background_jobs.stop_for_session(
+                        job.session_id,
+                        lambda script, backend=backend: backend.run_bash(script, 15, {}),
+                    )
+            except Exception:
+                _logger.exception("Failed to stop detached background jobs")
 
         # Messaging channels own child processes (the WhatsApp bridge). Without this they outlive the app, keep the
         # WhatsApp session connected but unmanaged, and block the next start ("auth directory is already owned").
@@ -1269,6 +1444,15 @@ class AgentRuntime:
         if external_user_id is None:
             external_user_id = '__system__'
 
+        # A bare number answering numbered channel actions (channels without
+        # buttons) selects that action instead of starting an agent turn.
+        if channel_id and session_id is None:
+            from backend.channel_actions import handle_text_reply
+            matched, ack = handle_text_reply(channel_id, external_user_id, message,
+                                             agent_id=agent_id)
+            if matched:
+                return {"response": ack or '', "tool_trace": []}
+
         _logger.info(
             "[handle_message] agent=%s sender=%s msg_preview=%.80r",
             agent_id, external_user_id, message,
@@ -1549,7 +1733,23 @@ class AgentRuntime:
         # history, then stop the originating agent from processing it as a new turn.
         is_human_message = not external_user_id.startswith(
             ('__agent__', '__system__', '__scheduler__'))
-        if is_human_message and not meta.get('escalation_reply'):
+        # `skip_escalation_consume` is the explicit marker set by the
+        # delegation auto-forward path; the other keys cover pre-existing
+        # agent traffic. Any of them means this message is not a human answer.
+        _agent_traffic_keys = (
+            'escalation_reply', 'agent_message', 'agent_reply',
+            'skip_escalation_consume',
+        )
+        _is_agent_traffic = any(bool(meta.get(k)) for k in _agent_traffic_keys)
+        if is_human_message and _is_agent_traffic:
+            _triggered_key = next(
+                (k for k in _agent_traffic_keys if meta.get(k)), 'unknown')
+            _logger.debug(
+                "[ESCALATION_GUARD] agent=%s session=%s suppressed escalation routing "
+                "because metadata marks agent traffic (key=%s)",
+                agent_id, session_id, _triggered_key,
+            )
+        if is_human_message and not _is_agent_traffic:
             from backend.escalation_routing import route_pending_escalation_reply
             escalation_result = route_pending_escalation_reply(
                 agent_id, session_id, message,
@@ -1676,7 +1876,8 @@ class AgentRuntime:
                 )
                 self._get_inject_queue(session_id).put({
                     'role': 'user',
-                    'content': message or '[Image]',
+                    'content': _injected_user_content(
+                        message or '[Image]', meta, agent, db_agent_id),
                 })
                 event_stream.emit('message_injected', {
                     'agent_id': agent_id,
@@ -2077,7 +2278,7 @@ class AgentRuntime:
             _logger.debug("Turn prefetch HIT for session %s — skipping context build", ctx.session_id)
         else:
             system_prompt = _ctx.build_system_prompt(agent, injected_system_vars=agent.get('injected_system_vars'))
-            tools = _ctx.build_tools(agent)
+            tools = _ctx.build_tools(agent, channel_id=ctx.channel_id)
             _used_prefetch = False
             messages = [{"role": "system", "content": system_prompt}]
 
@@ -2335,7 +2536,7 @@ class AgentRuntime:
             assigned_tool_ids = list(_agent_ctx_prebuilt.get('assigned_tool_ids', []))
             agent_context = dict(_agent_ctx_prebuilt)  # shallow copy to allow mutations
         else:
-            tools = _ctx.build_tools(agent)
+            tools = _ctx.build_tools(agent, channel_id=ctx.channel_id)
 
             # Build agent context for tool backends. Explorers use their own
             # configured tool set; everyone else resolves through sim_spec so
@@ -2399,10 +2600,22 @@ class AgentRuntime:
             # No DB assignment needed — every vision-capable agent can analyze images.
             if agent.get('vision_enabled', 1) and 'describe_image' not in assigned_tool_ids:
                 assigned_tool_ids.append('describe_image')
+            if agent.get('vision_enabled', 1) and 'describe_video' not in assigned_tool_ids:
+                assigned_tool_ids.append('describe_video')
+
+            # ask_user is on unless the agent turned it off.
+            if agent.get('ask_user_enabled', 1) and 'ask_user' not in assigned_tool_ids:
+                assigned_tool_ids.append('ask_user')
 
             # Agents with audio_enabled automatically get transcribe_audio.
             if agent.get('audio_enabled') and 'transcribe_audio' not in assigned_tool_ids:
                 assigned_tool_ids.append('transcribe_audio')
+
+            # Implicit companions (monitor wherever bash is available). Must
+            # match build_tools(), otherwise the authorization guard rejects a
+            # tool the model was told to use.
+            from backend.agent_runtime.tool_assignment import apply_implicit_tools
+            apply_implicit_tools(assigned_tool_ids)
 
             # Resolve workspace: workplace config takes priority over agent.workspace.
             # For tunnel workplaces, never fall back to the agent's /workspace path —
@@ -2426,6 +2639,14 @@ class AgentRuntime:
                     _workspace = agent.get('workspace') or None
             else:
                 _workspace = agent.get('workspace') or None
+
+            # A sandboxed agent without a workspace would get the whole repo
+            # (database, keys, source) mounted at /workspace. Give it its own
+            # directory so the container and the file tools agree on the root.
+            if (not _workspace and not _workplace_id and not agent.get('is_explorer')
+                    and agent.get('sandbox_enabled', 1)):
+                from backend.tools._workspace import default_sandbox_workspace
+                _workspace = default_sandbox_workspace(agent_id)
 
             # A LID-addressed WhatsApp DM reaches us as bare LID digits, which
             # look exactly like a phone number. Resolve the real identity once
@@ -2470,7 +2691,6 @@ class AgentRuntime:
                 'audio_enabled': agent.get('audio_enabled', 0),
                 'messaging_acl': agent.get('messaging_acl'),
                 'messaging_acl_mode': agent.get('messaging_acl_mode', 'whitelist'),
-                'enable_atg': bool(agent.get('enable_atg')) and bool(agent.get('enable_agent_state')),
                 'enable_cmp': bool(agent.get('enable_cmp')) and bool(agent.get('enable_agent_state')),
                 'workplace_switch_enabled': bool(agent.get('workplace_switch_enabled')),
             }
@@ -2485,6 +2705,7 @@ class AgentRuntime:
         # attested message/attachment identifiers.
         _trusted_meta = (_last_user or {}).get('metadata') or {}
         if isinstance(_trusted_meta, dict):
+            agent_context['trusted_turn_metadata'] = dict(_trusted_meta)
             if _trusted_meta.get('channel_message_id'):
                 agent_context['trusted_message_id'] = str(_trusted_meta['channel_message_id'])
             if _trusted_meta.get('attachment_info'):
@@ -2510,6 +2731,24 @@ class AgentRuntime:
                     agent_context['trusted_attachment_mime_types'] = _att_mime_types
                 if _att_paths:
                     agent_context['trusted_attachment_paths'] = _att_paths
+
+        # Tools a plugin lends for this message, plus the ones already lent to this
+        # conversation (an inter-agent session). Must run before the loop builds its
+        # executor, and must never be able to interrupt the turn.
+        assigned_tool_ids, tools = _apply_lent_tools(
+            agent_context, assigned_tool_ids, tools,
+            _trusted_meta if isinstance(_trusted_meta, dict) else {},
+            session_id=ctx.session_id, agent_id=db_agent_id,
+        )
+
+        # A turn started by a message marked "not to be remembered" (notify_agent save_memory=False) must not write
+        # to memory or the knowledge base either: the message's own flag only keeps it out of the summaries.
+        try:
+            _started_by = chatlog.get_last_entry(types=frozenset({'user'})) or {}
+            if isinstance(_started_by.get('metadata'), dict) and _started_by['metadata'].get('no_memory'):
+                agent_context['no_memory_turn'] = True
+        except Exception:
+            pass
 
         # Propagate agent_message_depth and from_agent_id from incoming message metadata
         if ctx.external_user_id.startswith("__agent__"):
@@ -2588,8 +2827,7 @@ class AgentRuntime:
                         ms = AgentState(always_execute=bool(agent.get('always_execute')))
             # Cross-task boundary handling. CMP (when enabled) owns it: the
             # detector routes the turn (continue/return/branch) and a branch
-            # IS the ATG re-arm — a fresh plan cycle on its own path. Agents
-            # with ATG but not CMP keep the original 2-way re-arm.
+            # starts a fresh plan cycle on its own path.
             _boundary_text = ""
             if not agent.get('is_subagent'):
                 for _msg in reversed(messages):
@@ -2604,7 +2842,6 @@ class AgentRuntime:
             # late slot only covers turns it skipped — e.g. brand-new sessions
             # where agent state didn't exist yet at assembly time (first-path
             # init happens here, after the classifier created ms).
-            _cmp_handled = _cmp_early_handled
             if (not _cmp_early_handled
                     and agent.get('enable_cmp') and agent.get('enable_agent_state')
                     and not agent.get('is_subagent')):
@@ -2614,26 +2851,12 @@ class AgentRuntime:
                     _cmp_res = _cmp_pkg.on_turn_boundary(
                         agent, ms, _cmp_chatlog, _boundary_text,
                         session_id=ctx.session_id, agent_id=agent['id'])
-                    _cmp_handled = _cmp_res is not None
                     if _cmp_res and _cmp_res.get('decision') not in ('continue', 'init'):
                         _logger.info("CMP boundary: %s -> %s (layer %s) for session %s",
                                      _cmp_res.get('decision'), _cmp_res.get('target'),
                                      _cmp_res.get('layer'), ctx.session_id)
                 except Exception:
                     _logger.exception("CMP boundary check failed — keeping current state")
-
-            # ATG re-arm (atg-only agents): when the previous task graph is
-            # finished and this message is a brand-new complex task, re-enter
-            # the plan/compile cycle so the new task gets its own graph.
-            if (not _cmp_handled and not is_new_session and ms.mode == 'execute'
-                    and agent.get('enable_atg') and not agent.get('is_subagent')):
-                try:
-                    from backend.agent_runtime import atg as _atg_pkg
-                    if _atg_pkg.maybe_rearm_atg(agent, ms, _boundary_text):
-                        _logger.info("ATG re-armed for session %s — new complex task detected",
-                                     ctx.session_id)
-                except Exception:
-                    _logger.exception("ATG re-arm check failed — keeping current state")
 
             # Sub-agents receive delegated tasks from their parent and
             # should never require plan/approval cycles. Force execute mode.
@@ -2765,9 +2988,10 @@ class AgentRuntime:
             is_error = False
 
         # Trigger background summarization via shared executor (skip for cross-agent sessions — the session
-        # owner's own turns will handle summarization when needed)
+        # owner's own turns will handle summarization when needed, and for a session flagged not to be remembered
+        # (notify_agent save_memory=False): nothing from it may become memory, so there is nothing to summarize)
         threshold = agent.get('summarize_threshold', 3)
-        if threshold and threshold > 0 and db_agent_id == agent_id:
+        if threshold and threshold > 0 and db_agent_id == agent_id and not _session_memory_blocked(ctx.session_id):
             self._bg_executor.submit(
                 _sum.maybe_summarize,
                 agent, ctx.session_id,
@@ -3090,11 +3314,31 @@ class AgentRuntime:
                 for sk_id, tool_defs in skills_data.items()]
 
     def send_as_bot(self, session_id: str, text: str,
-                    metadata: dict | None = None) -> bool:
-        """Admin takeover: save message as assistant and send via channel."""
+                    metadata: dict | None = None,
+                    actions: list | None = None) -> bool:
+        """Admin takeover: save message as assistant and send via channel.
+
+        ``actions`` (see backend.channel_actions) are validated up front and
+        raise ChannelActionError when malformed. True when the session exists
+        and the message was saved, whatever the channel did with it; use
+        ``deliver_as_bot`` to know that.
+        """
+        return self.deliver_as_bot(session_id, text, metadata=metadata, actions=actions)['saved']
+
+    def deliver_as_bot(self, session_id: str, text: str,
+                       metadata: dict | None = None,
+                       actions: list | None = None) -> dict:
+        """``send_as_bot``, saying what became of the send: ``{'saved', 'status', 'error'}``.
+
+        ``status`` is ``sent`` (or ``queued``, by a channel that sends from a queue), ``failed``, ``unknown`` (it timed
+        out after it was handed over and may have arrived: do not send it again unasked), ``no_channel`` (a session with
+        no channel, such as the web chat, where the saved message is what the person reads) or ``no_session``.
+        """
+        from backend.channel_actions import normalize_actions
+        actions = normalize_actions(actions)
         session = db.get_session_with_details(session_id)
         if not session:
-            return False
+            return {'saved': False, 'status': 'no_session', 'error': 'session not found'}
         meta = {'admin_takeover': True}
         if metadata:
             meta.update(metadata)
@@ -3119,14 +3363,16 @@ class AgentRuntime:
             'sender': 'admin',
         })
         # Send via channel if available
-        if session.get('channel_id'):
-            instance = channel_manager._active.get(session['channel_id'])
-            if instance and instance.is_running:
-                try:
-                    instance.send_message(session['external_user_id'], text)
-                except Exception as e:
-                    _logger.error("send_as_bot channel error: %s", e)
-        return True
+        if not session.get('channel_id'):
+            return {'saved': True, 'status': 'no_channel', 'error': None}
+        instance = channel_manager._active.get(session['channel_id'])
+        if not instance or not instance.is_running:
+            _logger.error("send_as_bot: channel %s is not running", session['channel_id'])
+            return {'saved': True, 'status': 'failed', 'error': 'the channel is not running'}
+        result = instance.deliver(session['external_user_id'], text, actions=actions or None)
+        if result['status'] not in ('sent', 'queued'):
+            _logger.error("send_as_bot channel error (%s): %s", result['status'], result['error'])
+        return {'saved': True, **result}
 
     def send_file_as_bot(self, session_id: str, file_path: str,
                          caption: str | None = None,
@@ -3200,8 +3446,9 @@ class AgentRuntime:
             metadata={'attachment_info': attachment_info},
         )
         message_id = message_id if type(message_id) in (int, str) else None
-        chatlog = chatlog_manager.get(agent_id, session_id)
-        chatlog.append({
+        # Deferred when a tool batch is open: an assistant text row between a
+        # tool_call and its tool_output corrupts history reconstruction.
+        append_or_defer_chatlog_echo(agent_id, session_id, {
             'type': 'final',
             'session_id': session_id,
             'content': content,
@@ -3467,7 +3714,7 @@ class AgentRuntime:
         if agent and self._is_busy(session_id):
             self._get_inject_queue(session_id).put({
                 'role': 'user',
-                'content': text,
+                'content': _injected_user_content(text, meta, agent, agent_id),
             })
             event_stream.emit('message_injected', {
                 'agent_id': agent_id,

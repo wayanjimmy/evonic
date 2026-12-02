@@ -102,20 +102,29 @@ def run_tool_result_gates(context: dict, tool_name: str, args: dict,
 # specific tool calls. Guards are plain callables:
 #   guard(agent_id: str, tool_name: str, args: dict) -> Optional[dict]
 # Return {'block': True, 'error': '...'} to block, or None to allow.
+# ``context`` carries trusted turn data, including ``turn_metadata``: the metadata of the
+# message that started the turn (for example a plugin's notification).
 
 _tool_guards: list = []
+# Guards registered with required=True fail closed: if one raises, the call is blocked
+# instead of being allowed (a guard that is a safety boundary must not fail open).
+_required_tool_guards: list = []
 
 
-def register_tool_guard(fn: Callable) -> None:
+def register_tool_guard(fn: Callable, required: bool = False) -> None:
     """Register a synchronous pre-execution tool guard."""
     if fn not in _tool_guards:
         _tool_guards.append(fn)
+    if required and fn not in _required_tool_guards:
+        _required_tool_guards.append(fn)
 
 
 def unregister_tool_guard(fn: Callable) -> None:
     """Remove a previously registered tool guard."""
     if fn in _tool_guards:
         _tool_guards.remove(fn)
+    if fn in _required_tool_guards:
+        _required_tool_guards.remove(fn)
 
 
 def check_tool_guards(agent_id: str, tool_name: str, args: dict,
@@ -130,7 +139,9 @@ def check_tool_guards(agent_id: str, tool_name: str, args: dict,
             if result and (result.get('block') or result.get('level') == 'requires_approval'):
                 return result
         except Exception:
-            pass
+            if guard in _required_tool_guards:
+                _logger.exception("Required tool guard failed; blocking %s", tool_name)
+                return {'block': True, 'error': 'Blocked: a required safety guard failed, so this call was not allowed.'}
     return None
 
 
@@ -287,6 +298,51 @@ def should_suppress_builtin(agent_id: str, tool_name: str, tool_def: dict) -> bo
     return False
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Tool Suppressor Registry
+# ══════════════════════════════════════════════════════════════════════════════
+# A suppressor states a standing reason why a tool must not exist for an agent,
+# as opposed to a tool guard, which blocks one individual call. Core consults it
+# twice: while building the tool list (so the model never sees the tool) and
+# immediately before the tool would run (so a list built earlier in the turn, or
+# a prefetched one, cannot slip through).
+#   suppressor(agent_id: str, tool_name: str) -> Optional[str]
+# Return a short human-readable reason to hide the tool, or None to keep it.
+# The first non-empty reason wins; a raising suppressor is logged and ignored so
+# a broken optional hook never hides a working tool.
+
+_tool_suppressors: list = []
+
+
+def register_tool_suppressor(fn: Callable) -> None:
+    """Register a tool suppressor."""
+    if fn not in _tool_suppressors:
+        _tool_suppressors.append(fn)
+
+
+def unregister_tool_suppressor(fn: Callable) -> None:
+    """Remove a previously registered tool suppressor."""
+    if fn in _tool_suppressors:
+        _tool_suppressors.remove(fn)
+
+
+def suppressed_tool_reason(agent_id: str, tool_name: str) -> Optional[str]:
+    """Return the first reason a plugin gives for hiding *tool_name*.
+
+    Suppressors run in registration order and the first non-empty reason wins,
+    so a later plugin cannot widen access a safety-oriented plugin removed.
+    """
+    for suppressor in list(_tool_suppressors):
+        try:
+            reason = suppressor(agent_id, tool_name)
+        except Exception:
+            _logger.exception("Plugin tool suppressor failed for %s", tool_name)
+            continue
+        if reason:
+            return str(reason)
+    return None
+
+
 # ═══════════════════════════════════════════════════════════════════
 # State Handler Registry
 # ═══════════════════════════════════════════════════════════════════
@@ -356,9 +412,3 @@ def get_state_summary(agent_state) -> dict:
         "states": agent_state.states,
         "registered_namespaces": list(_state_handlers.keys()),
     }
-
-# Re-export registry lists for lifecycle cleanup (plugin unload)
-def _get_all_registries():
-    return (_tool_guards, _message_interceptors, _builtin_suppressors,
-            _turn_context_providers, _busy_message_providers, _turn_gates,
-            _tool_result_gates, _attachment_policies)

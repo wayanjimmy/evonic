@@ -9,13 +9,24 @@ sidebar:
 
 Open **System Settings → Decision Models** to manage reusable, structured decision configuration. This area keeps model configuration in the existing **Models** registry; it does not create a second model catalogue.
 
-## Configure a compatible model
+## Configure a decision model
 
-1. Open **System Settings → Models** and edit the existing provider-backed model.
-2. In **Decision Models capability**, enable **Compatible with structured Decision Profiles**.
-3. Keep `decision-schema/v1` in **Supported schema versions** and save.
+Every model has a **Type**: **LLM** (chat and agents) or **Decision** (structured Decision Profiles only). A model is never both.
 
-A compatible model shows a **Decision ready** badge. Models without that capability remain visible in the normal registry but cannot be selected for a Decision Profile. This prevents incompatible model/schema pairs from being saved.
+1. Open **System Settings → Models** and add a model under the provider that serves decisions (a SystemOne provider defaults to **Decision**).
+2. Set **Type** to **Decision** and save. Chat-only fields (tokens, temperature, thinking, vision, global default) are hidden for decision models.
+
+A decision model shows a **Decision** badge and supports `decision-schema/v1`. Only enabled decision models can be selected for a Decision Profile or for DMSS on the **Safety** page, and decision models never appear in agent or chat model pickers. To use the same provider model for both roles, add it twice: once as an LLM and once as a decision model.
+
+### Use Cloudflare Workers AI Clef as a decision model
+
+Clef (`@cf/cloudflare/clef`, and the cheaper `clef-flash`) is a decision model: it answers typed questions with probabilities, the same contract as SystemOne, so it is served by the **SystemOne** protocol adapter.
+
+1. Add a provider with **Protocol Adapter** = *SystemOne* and **Endpoint** = `https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run/@cf/cloudflare/clef`, used exactly as written (nothing is appended). **API Key** is a Cloudflare API token with Workers AI access.
+2. Add a model under it with **Type** = *Decision* and **Upstream Model ID** = `clef` or `clef-flash` (`@cf/cloudflare/clef` also works). That upstream id is what tells the adapter to speak Clef: it sends `model`, leaves out the fields Clef does not define, and reads answers inside Cloudflare's `{"result": ...}` wrapper. A score question is put to Clef as a list of levels (one per whole step of its bounds, otherwise five) and the answer is scaled back to the field's own bounds.
+3. Pick the model as the primary (or fallback) of a profile, then try it in the **Playground**.
+
+**Test connection** and **Fetch models** probe `<endpoint>/models`, which Clef's run URL does not have, so they report an error for this provider; this does not affect decisions. Use the Playground to check the provider. Clef bills input tokens only, and the token counts it returns are kept with each decision's provider metadata. Clef cannot report that it dropped part of a long `state`; the runtime's 64 KB request limit keeps requests well inside its 65,536-token window.
 
 ## Create or edit a profile
 

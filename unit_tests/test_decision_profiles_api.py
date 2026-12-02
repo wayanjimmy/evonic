@@ -20,7 +20,7 @@ def _model(model_id="test/profile-primary"):
     return db.create_model({
         "id": model_id,
         "name": model_id,
-        "type": "remote",
+        "type": "decision",
         "provider": "test",
         "model_name": model_id.rsplit("/", 1)[-1],
         "capabilities": {"decision": {"enabled": True, "schema_versions": ["decision-schema/v1"]}},
@@ -204,5 +204,121 @@ def test_api_rejects_models_without_decision_capability(client):
     assert response.get_json()["error"] == {
         "code": "incompatible_model",
         "path": "primary_model_id",
-        "message": "must reference a model enabled for Decision Models",
+        "message": "must reference a decision model",
     }
+
+
+def test_sample_input_round_trips_and_survives_updates_that_omit_it():
+    _model()
+    sample = {"incident": "Payment-service outage", "impact": "Checkout is down", "count": 3}
+    created = db.create_decision_profile(_payload("application.sampled", sample_input=sample))
+    assert created["sample_input"] == sample
+    assert db.get_decision_profile("application.sampled")["sample_input"] == sample
+
+    # An update that does not mention the sample keeps it; an explicit value replaces it.
+    base = {k: v for k, v in created.items() if k not in {"sample_input", "revision", "created_at", "updated_at"}}
+    kept = db.update_decision_profile("application.sampled", {**base, "display_name": "Renamed"}, created["revision"])
+    assert kept["sample_input"] == sample and kept["display_name"] == "Renamed"
+    replaced = db.update_decision_profile("application.sampled", {**base, "sample_input": {"incident": "x"}}, kept["revision"])
+    assert replaced["sample_input"] == {"incident": "x"}
+    cleared = db.update_decision_profile("application.sampled", {**base, "sample_input": None}, replaced["revision"])
+    assert cleared["sample_input"] is None
+
+
+def test_profiles_without_a_sample_report_none_and_invalid_samples_are_rejected():
+    _model()
+    plain = db.create_decision_profile(_payload("application.unsampled"))
+    assert plain["sample_input"] is None
+    from models.mixins.decision_profiles import DecisionProfileValidationError
+    for bad in ("not an object", [1, 2], {"blob": "x" * 9000}):
+        with pytest.raises(DecisionProfileValidationError) as exc:
+            db.create_decision_profile(_payload("application.badsample", sample_input=bad))
+        assert exc.value.path == "sample_input"
+
+
+def test_sample_input_is_available_over_the_api(client):
+    _model()
+    db.create_decision_profile(_payload("application.apisample", sample_input={"incident": "disk full"}))
+    body = client.get("/api/admin/decision-profiles/application.apisample").get_json()
+    assert body["profile"]["sample_input"] == {"incident": "disk full"}
+
+
+def test_existing_database_gains_the_sample_column():
+    db._init_tables()
+    with sqlite3.connect(db.db_path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(decision_profiles)")}
+    assert "sample_input_json" in cols
+    db._init_tables()                      # idempotent
+
+
+def test_a_fallback_chain_round_trips_and_mirrors_its_first_entry():
+    for mid in ("test/profile-primary", "test/fb-1", "test/fb-2", "test/fb-3"):
+        _model(mid)
+    created = db.create_decision_profile(_payload("application.chain",
+                                                  fallback_model_ids=["test/fb-1", "test/fb-2"]))
+    assert created["fallback_model_ids"] == ["test/fb-1", "test/fb-2"]
+    assert created["fallback_model_id"] == "test/fb-1"
+    # A write with only fallback_model_id (the single-fallback editor) replaces the first and keeps the rest.
+    data = {k: v for k, v in created.items() if k != "fallback_model_ids"}
+    data["fallback_model_id"] = "test/fb-3"
+    updated = db.update_decision_profile("application.chain", data, created["revision"])
+    assert updated["fallback_model_ids"] == ["test/fb-3", "test/fb-2"]
+    # Clearing it clears the chain.
+    data = {k: v for k, v in updated.items() if k != "fallback_model_ids"}
+    data["fallback_model_id"] = None
+    cleared = db.update_decision_profile("application.chain", data, updated["revision"])
+    assert cleared["fallback_model_ids"] == [] and cleared["fallback_model_id"] is None
+
+
+def test_a_fallback_chain_is_validated():
+    from models.mixins.decision_profiles import DecisionProfileValidationError
+    for mid in ("test/profile-primary", "test/fb-1"):
+        _model(mid)
+    for ids, code in ((["test/fb-1", "test/fb-1"], "duplicate_fallback_model"),
+                      (["test/profile-primary"], "duplicate_fallback_model"),
+                      (["test/missing"], "unknown_model"),
+                      (["test/fb-1"] * 6, "too_many_fallback_models")):
+        with pytest.raises(DecisionProfileValidationError) as err:
+            db.validate_decision_profile(_payload("application.bad", fallback_model_ids=ids))
+        assert err.value.code == code
+
+
+def test_a_model_deep_in_a_fallback_chain_is_still_referenced():
+    for mid in ("test/profile-primary", "test/fb-1", "test/fb-2"):
+        _model(mid)
+    db.create_decision_profile(_payload("application.refs", fallback_model_ids=["test/fb-1", "test/fb-2"]))
+    assert "application.refs" in db.get_model_references("test/fb-2")["profiles"]
+    with db._connect() as conn:
+        assert db._model_is_referenced(conn.cursor(), "test/fb-2")
+
+
+def test_default_models_chain_round_trips_and_is_validated(client):
+    for index in range(6):
+        _model(f"test/default-{index}")
+    assert client.get("/api/admin/decision-default-models").get_json() == {"model_ids": []}
+
+    chain = [f"test/default-{index}" for index in range(5)]
+    saved = client.put("/api/admin/decision-default-models", json={"model_ids": chain})
+    assert saved.get_json() == {"success": True, "model_ids": chain}
+    assert client.get("/api/admin/decision-default-models").get_json() == {"model_ids": chain}
+
+    for bad, code in ((chain + ["test/default-5"], "too_many_default_models"),
+                      (["test/default-0", "test/default-0"], "duplicate_default_model"),
+                      (["missing/model"], "unknown_model")):
+        response = client.put("/api/admin/decision-default-models", json={"model_ids": bad})
+        assert response.status_code == 400
+        assert response.get_json()["error"]["code"] == code
+    assert db.get_default_decision_model_ids() == chain
+
+
+def test_active_profile_without_a_model_needs_the_default_chain(client):
+    _model()
+    missing = client.post("/api/admin/decision-profiles", json=_payload(primary_model_id=""))
+    assert missing.status_code == 400
+    assert missing.get_json()["error"]["path"] == "primary_model_id"
+
+    db.set_default_decision_model_ids(["test/profile-primary"])
+    created = client.post("/api/admin/decision-profiles", json=_payload(primary_model_id=""))
+    assert created.status_code == 201
+    assert created.get_json()["profile"]["primary_model_id"] == ""
+    assert created.get_json()["profile"]["fallback_model_ids"] == []

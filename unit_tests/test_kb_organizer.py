@@ -3,7 +3,7 @@
 Covers the pure helpers (doc listing, slug resolution, JSON parsing) and the
 ``_author_docs`` integration with the organizer sub-agent mocked: the
 create-collision guard (never mint a duplicate), update-by-slug for name variants,
-skip-on-failure, and the server-local /_self/kb config used so Grep/Read/Glob hit
+skip-on-failure, and the server-local /_self/kb config used so Grep/read_file/Glob hit
 the server KB even on a remote workplace.
 """
 
@@ -220,14 +220,14 @@ def test_rename_doc(brain):
     """evomem_writer.rename_doc fixes a misspelled doc name, keeping the old name
     as an alias and preserving the body."""
     W.upsert_doc(AGENT, title="Yonix", doc_type="person", description="teman",
-                 body="Yonix teman SD [[Robin]].")
+                 body="Yonix teman SD [[Demo]].")
     new = W.rename_doc(AGENT, "yonix", "Yondix")
     assert new == "yondix"
     assert not os.path.exists(f"agents/{AGENT}/kb/yonix.md")     # old file gone
     d = W.read_doc(AGENT, "yondix")
     assert d["frontmatter"]["title"] == "Yondix"
     assert "Yonix" in (d["frontmatter"].get("aliases") or [])   # old name → alias
-    assert "teman SD [[Robin]]" in d["body"]                     # body preserved
+    assert "teman SD [[Demo]]" in d["body"]                     # body preserved
 
 
 def test_author_docs_rename_action(brain):
@@ -319,6 +319,18 @@ def test_link_in_doc_alias_form_when_target_differs(brain):
 def test_link_in_doc_skips_already_linked(brain):
     W.upsert_doc(AGENT, title="X", doc_type="note", description="d", body="uses [[ERPNext]] daily")
     assert W.link_in_doc(AGENT, "x", "ERPNext", "ERPNext") is False   # no plain mention → no-op
+
+
+def test_link_in_doc_skips_code_spans_and_fences(brain):
+    body = "token `X_BEARER_TOKEN` perlu dirotasi\n```\nX_BEARER_TOKEN=1\n```\nlalu X_BEARER_TOKEN dipakai"
+    W.upsert_doc(AGENT, title="X", doc_type="note", description="d", body=body)
+    assert W.link_in_doc(AGENT, "x", "X_BEARER_TOKEN", "X_BEARER_TOKEN") is True
+    out = W.read_doc(AGENT, "x")["body"]
+    assert "`X_BEARER_TOKEN` perlu" in out and "X_BEARER_TOKEN=1" in out
+    assert "lalu [[X_BEARER_TOKEN]] dipakai" in out
+
+    W.upsert_doc(AGENT, title="Y", doc_type="note", description="d", body="hanya `X_BEARER_TOKEN` di sini")
+    assert W.link_in_doc(AGENT, "y", "X_BEARER_TOKEN", "X_BEARER_TOKEN") is False
 
 
 def test_link_in_doc_no_partial_word_match(brain):
@@ -476,7 +488,7 @@ def test_spawn_organizer_forces_server_local_kb_config(tmp_path):
     captured = {}
     es = _FakeES()
 
-    def _fake_spawn(parent, build_config, id_kind="explorer"):
+    def _fake_spawn(parent, build_config, id_kind="explorer", keep_ttl=None):
         captured["cfg"] = build_config("eid")
         captured["id_kind"] = id_kind
         return "eid"

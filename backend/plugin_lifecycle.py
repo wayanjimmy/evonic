@@ -18,6 +18,7 @@ import types
 import zipfile
 import tempfile
 import importlib.util
+from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 import inspect
 import traceback
 from collections import deque
@@ -26,9 +27,11 @@ from typing import Dict, Any, List, Optional, Callable, Tuple
 from concurrent.futures import ThreadPoolExecutor
 
 from backend.plugin_sdk import PluginSDK
+from backend.version import minimum_version_error
+from backend.zip_validator import copytree_ignore
 from backend.plugin_hooks import (
     _tool_guards, _message_interceptors, _builtin_suppressors,
-    _turn_gates, _tool_result_gates,
+    _tool_suppressors, _turn_gates, _tool_result_gates,
     _state_handlers, _unload_plugin_state_handlers,
 )
 
@@ -36,6 +39,41 @@ _logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGINS_DIR = os.path.join(BASE_DIR, 'plugins')
+
+# Plugins that became core features. A leftover copy in plugins/ is ignored and
+# cannot be reinstalled, so it never registers a second copy of the feature.
+RETIRED_PLUGIN_IDS = frozenset({'ask_user'})
+
+# Suffixes a plugin module may be distributed as, highest precedence first.
+# Source wins over bytecode, bytecode over native code: development, hot reload
+# and __pycache__ invalidation keep behaving exactly as they do today, and a
+# compiled artifact is only used when no source ships alongside it.
+_CODED_SUFFIXES = ('.py',) + tuple(BYTECODE_SUFFIXES) + tuple(EXTENSION_SUFFIXES)
+
+
+def _resolve_module_file(base_dir: str, stem: str) -> Optional[str]:
+    """Return the file implementing <stem> inside base_dir, or None.
+
+    Accepts every distribution shape a plugin may ship:
+        handler.py                               plain source
+        handler.pyc                              sourceless bytecode
+        handler.cpython-311-x86_64-linux-gnu.so  native extension (Cython/Nuitka/C)
+    A bare <stem>.so matches too, since ".so" is part of EXTENSION_SUFFIXES.
+    The result is handed to importlib.util.spec_from_file_location, which already
+    knows how to load all three forms.
+    """
+    if not base_dir:
+        return None
+    for suffix in _CODED_SUFFIXES:
+        candidate = os.path.join(base_dir, f'{stem}{suffix}')
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _is_compiled_module(path: Optional[str]) -> bool:
+    """True when path points at a compiled artifact instead of plain source."""
+    return bool(path) and not path.endswith('.py')
 
 # Supported events
 VALID_EVENTS = {
@@ -80,6 +118,15 @@ class PluginManager:
         from models.db import db
         return db.get_setting(f'plugin_enabled:{plugin_id}') == '1'
 
+    def is_plugin_enabled(self, plugin_id: str) -> bool:
+        """Public, Flask-free "is this plugin enabled?" — safe outside a request.
+
+        ``get_plugin()`` is a UI accessor: it reads ``current_app.url_map`` and therefore needs an
+        application context. Agent turns run in worker threads that have none, so anything deciding
+        whether a plugin's tools may be used must ask this instead.
+        """
+        return self._is_plugin_enabled(plugin_id)
+
     def _load_all(self):
         """Load handlers from all enabled plugins at startup."""
         self._nav_cache = None
@@ -89,12 +136,17 @@ class PluginManager:
         self._event_bridges.clear()
         for plugin in self.list_plugins():
             if self._is_plugin_enabled(plugin['id']):
+                too_old = minimum_version_error(plugin.get('min_evonic_version'), f'Plugin "{plugin["id"]}"')
+                if too_old:                       # e.g. Evonic was downgraded after it was enabled
+                    _logger.warning("Not loading plugin: %s", too_old)
+                    self.add_log(plugin['id'], 'error', f'Not loaded: {too_old}')
+                    continue
                 self._load_plugin(plugin['id'])
 
     def _load_plugin(self, plugin_id: str, manifest: dict = None):
         """Load a plugin's handler.py and register its event handlers."""
         plugin_dir = os.path.join(PLUGINS_DIR, plugin_id)
-        handler_path = os.path.join(plugin_dir, 'handler.py')
+        handler_path = _resolve_module_file(plugin_dir, 'handler')
 
         # Register the plugin directory as a package so relative imports work
         pkg_name = f'plugin_pkg_{plugin_id}_{id(self)}'
@@ -119,7 +171,7 @@ class PluginManager:
 
         module = None
 
-        if os.path.isfile(handler_path):
+        if handler_path:
             try:
                 # Load handler.py as a submodule of that package
                 module_name = f'{pkg_name}.handler'
@@ -171,8 +223,8 @@ class PluginManager:
         route_module = module
 
         if route_module is None or not hasattr(route_module, 'create_blueprint') or not callable(route_module.create_blueprint):
-            routes_path = os.path.join(plugin_dir, 'routes.py')
-            if os.path.isfile(routes_path):
+            routes_path = _resolve_module_file(plugin_dir, 'routes')
+            if routes_path:
                 try:
                     routes_module_name = f'{pkg_name}.routes'
                     routes_spec = importlib.util.spec_from_file_location(routes_module_name, routes_path)
@@ -222,17 +274,30 @@ class PluginManager:
             return
 
         try:
-            parameters = inspect.signature(hook).parameters.values()
-            accepts_sdk = any(
-                p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                           inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                           inspect.Parameter.VAR_POSITIONAL)
-                for p in parameters
-            )
+            arity_known = True
+            try:
+                parameters = inspect.signature(hook).parameters.values()
+                accepts_sdk = any(
+                    p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                               inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                               inspect.Parameter.VAR_POSITIONAL)
+                    for p in parameters
+                )
+            except (ValueError, TypeError):
+                # Compiled hooks (Cython/Nuitka/plain C extension) may expose no
+                # introspectable signature at all. Assume the modern form, then
+                # let the TypeError fallback below demote to the legacy one.
+                accepts_sdk = True
+                arity_known = False
             if accepts_sdk:
                 sdk = PluginSDK(plugin_id, self.get_plugin_config(plugin_id), {},
                                 log_callback=self.add_log)
-                hook(sdk)
+                try:
+                    hook(sdk)
+                except TypeError:
+                    if arity_known:
+                        raise
+                    hook()
             else:
                 hook()
             self.add_log(plugin_id, 'info', f"Lifecycle hook completed: {hook_name}")
@@ -265,6 +330,7 @@ class PluginManager:
 
         # Unregister side-channel and synchronous lifecycle hooks
         for registry in (_tool_guards, _message_interceptors, _builtin_suppressors,
+                         _tool_suppressors,
                          _turn_gates, _tool_result_gates):
             registry[:] = [fn for fn in registry
                            if not getattr(fn, '__module__', '').startswith(prefix)]
@@ -323,8 +389,21 @@ class PluginManager:
                     "Failed to clear __pycache__ for %s: %s", plugin_id, e
                 )
         
+        # The database is the authority on whether a plugin is on (as at startup); the "enabled" flag in plugin.json
+        # is only a default and can be stale, which used to leave a plugin unloaded after a settings save.
+        # A compiled handler cannot be swapped inside a live process: dlopen never
+        # unloads, so a replaced .so keeps running the old code. Say so instead of
+        # silently pretending the reload took effect.
+        compiled_handler = _resolve_module_file(plugin_dir, 'handler')
+        if _is_compiled_module(compiled_handler):
+            kind = 'bytecode (.pyc)' if compiled_handler.endswith('.pyc') else 'native (.so)'
+            message = (f'Handler shipped as {kind}; a replacement needs an Evonic '
+                       f'restart before it takes effect')
+            self.add_log(plugin_id, 'warn', message)
+            _logger.warning('%s: %s', plugin_id, message)
+
         manifest = self._read_manifest(plugin_id)
-        if manifest and manifest.get('enabled', False):
+        if manifest and self._is_plugin_enabled(plugin_id):
             self._load_plugin(plugin_id, manifest=manifest)
 
     # ── Logging ──
@@ -398,6 +477,45 @@ class PluginManager:
             })
         return sorted(endpoints, key=lambda item: (item['path'], item['methods'], item['endpoint']))
 
+    def get_plugin_tools(self, plugin_id: str) -> List[Dict[str, Any]]:
+        """Return the agent tools a plugin declares in its ``tools_file``, for display.
+
+        Read from the file whether or not the plugin is enabled, so an admin can see what enabling it would add.
+        ``implemented`` says whether ``backend/tools/<name>.py`` exists, which a tool needs in order to run.
+        """
+        manifest = self._read_manifest(plugin_id) or {}
+        tools_file = manifest.get('tools_file')
+        if not tools_file:
+            return []
+        plugin_dir = os.path.join(PLUGINS_DIR, plugin_id)
+        data = self._read_json_cached(os.path.join(plugin_dir, tools_file))
+        if not isinstance(data, list):
+            return []
+        tools = []
+        for item in data:
+            fn = item.get('function') if isinstance(item, dict) else None
+            name = fn.get('name') if isinstance(fn, dict) else None
+            if not name:
+                continue
+            schema = fn.get('parameters') if isinstance(fn.get('parameters'), dict) else {}
+            required = set(schema.get('required') or [])
+            parameters = [{'name': pname,
+                           'type': pdef.get('type', '') if isinstance(pdef, dict) else '',
+                           'description': pdef.get('description', '') if isinstance(pdef, dict) else '',
+                           'enum': pdef.get('enum') if isinstance(pdef, dict) else None,
+                           'items': (pdef.get('items') or {}).get('type') if isinstance(pdef, dict) and isinstance(pdef.get('items'), dict) else None,
+                           'required': pname in required}
+                          for pname, pdef in (schema.get('properties') or {}).items()]
+            tools.append({
+                'id': f'plugin:{plugin_id}:{name}',
+                'name': name,
+                'description': fn.get('description', ''),
+                'parameters': parameters,
+                'implemented': bool(re.match(r'^[A-Za-z0-9_]+$', name)) and os.path.isfile(
+                    os.path.join(plugin_dir, 'backend', 'tools', f'{name}.py')),
+            })
+        return tools
+
     def dispatch(self, event_name: str, event_data: dict):
         """Dispatch an event via the event stream (non-blocking). Backward compat."""
         from backend.event_stream import event_stream
@@ -419,6 +537,8 @@ class PluginManager:
         if not os.path.isdir(PLUGINS_DIR):
             return plugins
         for name in sorted(os.listdir(PLUGINS_DIR)):
+            if name in RETIRED_PLUGIN_IDS:
+                continue
             plugin_dir = os.path.join(PLUGINS_DIR, name)
             manifest_path = os.path.join(plugin_dir, 'plugin.json')
             if not os.path.isfile(manifest_path):
@@ -505,8 +625,9 @@ class PluginManager:
             if not plugin.get('enabled'):
                 continue
             plugin_dir = plugin.get('_dir', os.path.join(PLUGINS_DIR, pid))
-            tool_path = os.path.join(plugin_dir, 'backend', 'tools', f'{tool_name}.py')
-            if os.path.isfile(tool_path):
+            tool_path = _resolve_module_file(
+                os.path.join(plugin_dir, 'backend', 'tools'), tool_name)
+            if tool_path:
                 return tool_path, pid
         return None, None
 
@@ -527,6 +648,7 @@ class PluginManager:
                         'label': item.get('label', ''),
                         'path': item.get('path', ''),
                         'plugin_id': plugin['id'],
+                        'plugin_name': plugin.get('name') or plugin['id'],
                     })
         self._nav_cache = items
         return items
@@ -622,6 +744,8 @@ class PluginManager:
         manifest['event_count'] = len(manifest['events'])
         manifest['endpoints'] = self.get_plugin_endpoints(plugin_id)
         manifest['endpoint_count'] = len(manifest['endpoints'])
+        manifest['tools'] = self.get_plugin_tools(plugin_id)
+        manifest['tool_count'] = len(manifest['tools'])
         manifest['variables'] = manifest.get('variables', [])
         manifest['config'] = self.get_plugin_config(plugin_id)
 
@@ -676,6 +800,12 @@ class PluginManager:
             plugin_id = manifest.get('id', '')
             if not re.match(r'^[a-zA-Z0-9_-]+$', plugin_id):
                 return {'error': f'Invalid plugin id: {plugin_id}'}
+            if plugin_id in RETIRED_PLUGIN_IDS:
+                return {'error': f'Plugin "{plugin_id}" is now built into Evonic and cannot be installed.'}
+
+            too_old = minimum_version_error(manifest.get('min_evonic_version'), f'Plugin "{plugin_id}"')
+            if too_old:
+                return {'error': too_old}
 
             plugin_src = os.path.dirname(manifest_path)
             plugin_dest = os.path.join(PLUGINS_DIR, plugin_id)
@@ -685,7 +815,7 @@ class PluginManager:
 
             if os.path.exists(plugin_dest):
                 shutil.rmtree(plugin_dest)
-            shutil.copytree(plugin_src, plugin_dest)
+            shutil.copytree(plugin_src, plugin_dest, ignore=copytree_ignore)
 
             self.reload_plugin(plugin_id)
             return manifest
@@ -702,6 +832,12 @@ class PluginManager:
         plugin_id = manifest.get('id', '')
         if not re.match(r'^[a-zA-Z0-9_-]+$', plugin_id):
             return {'error': f'Invalid plugin id: {plugin_id}'}
+        if plugin_id in RETIRED_PLUGIN_IDS:
+            return {'error': f'Plugin "{plugin_id}" is now built into Evonic and cannot be installed.'}
+
+        too_old = minimum_version_error(manifest.get('min_evonic_version'), f'Plugin "{plugin_id}"')
+        if too_old:
+            return {'error': too_old}
 
         plugin_dest = os.path.join(PLUGINS_DIR, plugin_id)
         source_norm = os.path.normpath(os.path.abspath(source_dir))
@@ -712,7 +848,7 @@ class PluginManager:
                 return {'error': f'Plugin "{plugin_id}" is already installed. Uninstall it first or use force to overwrite.'}
             if os.path.exists(plugin_dest):
                 shutil.rmtree(plugin_dest)
-            shutil.copytree(source_dir, plugin_dest)
+            shutil.copytree(source_dir, plugin_dest, ignore=copytree_ignore)
 
         self.reload_plugin(plugin_id)
         return manifest
@@ -741,8 +877,13 @@ class PluginManager:
 
     def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> Dict[str, Any]:
         """Enable or disable a plugin. State is stored in DB, not in plugin.json."""
-        if not self._read_manifest(plugin_id):
+        manifest = self._read_manifest(plugin_id)
+        if not manifest:
             return {'error': f'Plugin not found: {plugin_id}'}
+        if enabled:
+            too_old = minimum_version_error(manifest.get('min_evonic_version'), f'Plugin "{plugin_id}"')
+            if too_old:
+                return {'error': too_old}
 
         from models.db import db
         db.set_setting(f'plugin_enabled:{plugin_id}', '1' if enabled else '0')
@@ -832,6 +973,11 @@ class PluginManager:
                     clean[name] = str(val)
             except (ValueError, TypeError):
                 return {'error': f'Invalid value for {var_def.get("label", name)}: expected {var_type}'}
+            # Variables named *_JSON hold structured config; reject malformed JSON
+            # here so a broken value is never persisted and then silently ignored.
+            json_error = self._validate_json_variable(name, var_def, clean[name])
+            if json_error:
+                return {'error': json_error}
 
         from models.db import db
         for name, val in clean.items():
@@ -839,6 +985,26 @@ class PluginManager:
 
         self.reload_plugin(plugin_id)
         return {'success': True, 'config': self.get_plugin_config(plugin_id)}
+
+    @staticmethod
+    def _validate_json_variable(name: str, var_def: Dict[str, Any],
+                                value: Any) -> Optional[str]:
+        """Return an error message when a *_JSON variable does not hold valid JSON."""
+        if not str(name).upper().endswith('_JSON'):
+            return None
+        label = var_def.get('label', name)
+        text = str(value if value is not None else '').strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as e:
+            return (f'Invalid JSON in {label}: {e.msg} '
+                    f'(line {e.lineno}, column {e.colno})')
+        if not isinstance(parsed, (dict, list)):
+            return (f'Invalid JSON in {label}: expected an object or array, '
+                    f'got {type(parsed).__name__}')
+        return None
 
     # ── Per-Agent Plugin Settings ──
 
@@ -894,6 +1060,11 @@ class PluginManager:
             if var_type == 'boolean':
                 db.set_setting(key, '1' if val else '0')
             else:
+                if var_type == 'select':
+                    allowed = [str(o['value'] if isinstance(o, dict) else o)
+                               for o in var_def.get('options') or []]
+                    if str(val) not in allowed:
+                        return {'error': f"Invalid value for {name}: must be one of {', '.join(allowed)}"}
                 db.set_setting(key, str(val))
         return {'success': True}
 

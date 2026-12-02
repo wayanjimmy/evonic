@@ -27,6 +27,8 @@ from models.mixins import (
     TransferJobMixin,
     SystemAlertMixin,
     EscalationMixin,
+    SessionFlagsMixin,
+    BackgroundJobsMixin,
 )
 
 
@@ -53,6 +55,8 @@ class Database(
     TransferJobMixin,
     SystemAlertMixin,
     EscalationMixin,
+    SessionFlagsMixin,
+    BackgroundJobsMixin,
 ):
     def __init__(self, db_path: str = config.DB_PATH):
         self.db_path = db_path

@@ -219,6 +219,11 @@ def api_test_provider(provider_id):
     if not provider:
         return jsonify({"error": "Provider not found"}), 404
 
+    # A model may override the provider's connection source; test that instead.
+    override = ((request.get_json(silent=True) or {}).get("base_url") or "").strip()
+    if override:
+        provider = {**provider, "endpoint": override}
+
     if provider.get("api_format") == "claude_cli":
         from backend.provider.claude_cli import get_status
         status = get_status(force=True)
@@ -229,6 +234,19 @@ def api_test_provider(provider_id):
     adapter, base_url = _provider_adapter(provider)
     if adapter is None or not base_url:
         return jsonify({"success": False, "error": "Provider has an invalid endpoint or adapter configuration"}), 400
+
+    # Native decision providers expose no discovery route (``GET {base_url}/models``
+    # answers 404), so probe them with a real, minimal decision request instead.
+    if adapter.key is AdapterKey.SYSTEMONE_QUESTIONS_V1:
+        from backend.tools.lib import systemone_probe
+
+        payload, status = systemone_probe.run_probe(
+            base_url,
+            model_name=provider.get("model_name"),
+            api_key=provider.get("api_key"),
+            label=f"provider:{provider_id}",
+        )
+        return jsonify(payload), status
 
     # This is a synthetic discovery probe; it never submits a production prompt.
     url = f"{base_url}{adapter.discovery_path()}"
@@ -316,6 +334,7 @@ def api_add_model_from_provider(provider_id):
         "timeout": data.get("timeout", 60),
         "thinking": data.get("thinking", 0),
         "thinking_budget": data.get("thinking_budget", 0),
+        "reasoning_effort": data.get("reasoning_effort"),
         "enabled": 1,
         "api_format": provider.get("api_format", "openai"),
     }

@@ -342,16 +342,6 @@ html.dark {
 .setting-subgroup-body .setting-row:hover {
     background: var(--bg-hover);
 }
-.vision-models-group .setting-row-control {
-    width: min(100%, 420px);
-    min-width: 0;
-    max-width: 100%;
-}
-.vision-models-group .setting-select {
-    width: 100%;
-    min-width: 0;
-    max-width: none;
-}
 
 /* ---------- Setting rows ---------- */
 .setting-row {
@@ -1027,7 +1017,6 @@ html.dark mark, html.dark .search-mark { background: rgb(250 204 21 / .28); box-
 #section-general .setting-subgroup-head h4 { font-size: 1.25rem; font-weight: 700; letter-spacing: -.01em; text-transform: none; color: var(--text-heading); }
 #section-general .setting-subgroup-head p { font-size: .875rem; }
 #section-general .setting-subgroup-body { border: 1px solid var(--st-line); border-radius: .75rem; background: transparent; overflow: hidden; }
-#section-general .vision-models-group .setting-row-control { width: 100%; max-width: 40rem; }
 
 @media (max-width: 767px) {
     #section-general > .setting-group > .setting-group-head h3 { font-size: 1.4rem; }
@@ -1309,7 +1298,7 @@ html.dark .mcd-pill.warn { color: #f2b84b; }
 .mcd-btn:focus-visible, .mcd-ib:focus-visible, .mcd-menu button:focus-visible, .mcd-copy:focus-visible, .mcd-seg button:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; }
 .mcd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20.5rem), 1fr)); gap: .875rem; }
 .mcd-empty { grid-column: 1 / -1; padding: 1.25rem; text-align: center; font-size: .85rem; color: var(--text-muted); border: 1px dashed var(--st-line); border-radius: .875rem; }
-.mcd-card { position: relative; display: flex; flex-direction: column; gap: .75rem; min-width: 0; padding: .875rem .875rem .75rem; border: 1px solid var(--st-line); border-radius: 1rem; background: var(--st-surface); transition: border-color .15s, box-shadow .15s; }
+.mcd-card { cursor: pointer; position: relative; display: flex; flex-direction: column; gap: .75rem; min-width: 0; padding: .875rem .875rem .75rem; border: 1px solid var(--st-line); border-radius: 1rem; background: var(--st-surface); transition: border-color .15s, box-shadow .15s; }
 .mcd-card:hover, .mcd-card:focus-within { border-color: var(--st-accent); box-shadow: 0 10px 24px -14px rgb(0 0 0 / .45); }
 .mcd-card.is-default { border-color: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-soft); }
 .mcd-card.is-off .mcd-head, .mcd-card.is-off .mcd-facts { opacity: .55; }
@@ -1322,6 +1311,10 @@ html.dark .mcd-pill.warn { color: #f2b84b; }
 .mcd-name { font-weight: 650; font-size: .95rem; line-height: 1.25; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mcd-id { display: flex; align-items: center; gap: .375rem; margin-top: 2px; font-family: var(--st-mono); font-size: .72rem; color: var(--text-muted); min-width: 0; }
 .mcd-id > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Registry id (primary key in llm_models): fixed at creation, so it can differ from the model name. */
+.mcd-regid { display: flex; align-items: center; gap: .375rem; margin-top: 1px; font-family: var(--st-mono); font-size: .68rem; color: var(--text-muted); opacity: .85; min-width: 0; }
+.mcd-regid::before { content: "id"; flex: none; padding: 0 .25rem; border-radius: 3px; background: rgb(148 163 184 / .18); font-size: .6rem; letter-spacing: .02em; opacity: .9; }
+.mcd-regid > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mcd-copy { display: grid; padding: 2px; border: 0; border-radius: 5px; background: transparent; color: var(--text-muted); cursor: pointer; opacity: 0; transition: opacity .12s; }
 .mcd-copy svg { width: 13px; height: 13px; }
 .mcd-card:hover .mcd-copy, .mcd-copy:focus-visible { opacity: 1; }
@@ -1383,7 +1376,6 @@ html.dark .mcd-pingres.ok { color: #4fd49a; }
 #group-models-routing .setting-subgroup-body { border: 0; border-radius: 0; background: transparent; }
 #group-models-routing .setting-subgroup-body .setting-row { padding: 1.125rem 1.25rem; }
 #group-models-routing .setting-subgroup-body .setting-row:last-child { border-bottom: 0; }
-#group-models-routing .vision-models-group .setting-row-control { width: min(100%, 36rem); max-width: 100%; }
 @media (max-width: 767px) {
     #group-models-routing .setting-subgroup-head, #group-models-routing .setting-subgroup-body .setting-row { padding-inline: .75rem; }
 }

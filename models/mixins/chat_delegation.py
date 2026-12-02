@@ -115,6 +115,19 @@ class ChatDelegationMixin:
     def get_session_state(self, session_id: str, agent_id: str) -> Optional[str]:
         return self._chat_db(agent_id).get_session_state(session_id)
 
+    def grant_session_tools(self, session_id: str, tool_ids: List[str], owner: str,
+                            agent_id: str, granted_by: str = None,
+                            ttl_seconds: int = 259200) -> List[str]:
+        """Lend ``owner``'s tools to one session (see ``backend.agent_runtime.session_tools``)."""
+        return self._chat_db(agent_id).grant_session_tools(
+            session_id, tool_ids, owner, granted_by=granted_by, ttl_seconds=ttl_seconds)
+
+    def list_session_tool_grants(self, session_id: str, agent_id: str) -> List[Dict[str, Any]]:
+        return self._chat_db(agent_id).list_session_tool_grants(session_id)
+
+    def revoke_session_tools(self, session_id: str, agent_id: str, tool_ids: List[str] = None) -> int:
+        return self._chat_db(agent_id).revoke_session_tools(session_id, tool_ids=tool_ids)
+
     def clear_session(self, session_id: str, agent_id: str = None, no_archive: bool = False):
         agent_id = agent_id or self._find_agent_for_session(session_id)
         if agent_id:
@@ -377,7 +390,7 @@ class ChatDelegationMixin:
 
 
     def get_all_sessions(self, search: str = None, limit: int = 50, offset: int = 0,
-                          exclude_test: bool = True) -> tuple:
+                          exclude_test: bool = True, agent_id: str = None) -> tuple:
         """Query session_index (materialized view in main DB) joined with agents/channels.
 
         Single query against the main DB — no ATTACH/DETACH, no UNION ALL,
@@ -385,6 +398,9 @@ class ChatDelegationMixin:
         where_parts = ["si.archived = 0"]
         where_params = []
 
+        if agent_id:
+            where_parts.append("si.agent_id = ?")
+            where_params.append(agent_id)
         if exclude_test:
             where_parts.append(
                 "NOT (si.external_user_id = 'web_test' AND si.channel_id IS NULL)"
@@ -529,6 +545,12 @@ class ChatDelegationMixin:
 
     def get_active_dimensions(self, agent_id: str, limit: int = 50) -> List[str]:
         return self._chat_db(agent_id).get_active_dimensions(limit)
+
+    def touch_dirs(self, agent_id: str, paths) -> None:
+        self._chat_db(agent_id).touch_dirs(paths)
+
+    def get_frequent_dirs(self, agent_id: str, query: str = '', limit: int = 15) -> List[Dict[str, Any]]:
+        return self._chat_db(agent_id).get_frequent_dirs(query, limit)
 
     def supersede_memory(self, agent_id: str, old_memory_id: int, new_memory_id: int):
         self._chat_db(agent_id).supersede_memory(old_memory_id, new_memory_id)

@@ -16,10 +16,14 @@ sys.path.append(_envcrypt_path)
 # the loader defaults to override=False, so a second call is a no-op for
 # variables that already exist in os.environ. No duplicate work, no surprises.
 _envcrypt_config = os.path.join(os.path.expanduser('~'), '.envcrypt.yaml')
+# Resolve .env against this file, never against the process cwd: the launcher
+# does not chdir, so a server started from elsewhere used to boot with an empty
+# environment (no ADMIN_PASSWORD_HASH, a new SECRET_KEY written every start).
+_ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
 if os.path.exists(_envcrypt_config):
     try:
         import envcrypt
-        envcrypt.load(".env")
+        envcrypt.load(_ENV_FILE)
     except Exception:
         from backend.dotenv_loader import load_dotenv
         load_dotenv()
@@ -167,15 +171,36 @@ if not _SECRET_KEY_ENV:
             _f.write(f"SECRET_KEY={_SECRET_KEY_ENV}\n")
 
     os.environ["SECRET_KEY"] = _SECRET_KEY_ENV
-    _logger.info("Generated new SECRET_KEY and saved to .env")
-    _logger.warning(
-        "SECRET_KEY was written to .env. Ensure this file is NOT world-readable "
-        "(e.g. chmod 600 .env on Linux) — if leaked, session signing keys and "
-        "all encrypted cookies can be forged."
-    )
+    # The key signs sessions, so keep .env private to the owner. Only warn when
+    # that is not possible (e.g. a filesystem without POSIX permissions).
+    try:
+        os.chmod(_env_path, 0o600)
+        _logger.info("Generated new SECRET_KEY and saved to .env (mode 600)")
+    except OSError:
+        _logger.info("Generated new SECRET_KEY and saved to .env")
+        _logger.warning(
+            "Could not restrict .env to the owner. Make sure it is NOT "
+            "world-readable (e.g. chmod 600 .env) — if leaked, session signing "
+            "keys and all encrypted cookies can be forged."
+        )
+
+
+def cli_api_token():
+    """Local token the `evonic terminal` CLI sends as a Bearer credential.
+
+    Derived from SECRET_KEY so the server and CLI agree without extra state.
+    """
+    import hashlib
+    import hmac
+    return hmac.new(_SECRET_KEY_ENV.encode(), b"evonic-cli", hashlib.sha256).hexdigest()
 
 SECRET_KEY = _SECRET_KEY_ENV
 HOST = os.getenv("HOST", "0.0.0.0")
+# Peers allowed to set X-Forwarded-* headers (comma-separated IPs/CIDRs). Requests
+# from any other peer have those headers ignored, so a client reaching the port
+# directly cannot spoof its IP past the login rate limit. Default: a reverse
+# proxy on the same host; add the proxy's address for a remote proxy.
+TRUSTED_PROXIES = os.getenv("TRUSTED_PROXIES", "127.0.0.1,::1")
 PORT = _get_env_int("PORT", 8080, min_val=1, max_val=65535)
 
 # Default avatars for agents without an uploaded image (generated from the agent's name, Boring Avatars style).
@@ -226,17 +251,40 @@ SANDBOX_MAX_CONTAINERS = _get_env_int("SANDBOX_MAX_CONTAINERS", 10, min_val=1, m
 SANDBOX_PERSISTENT_CONTAINER_ENABLED = _get_env_bool(
     "SANDBOX_PERSISTENT_CONTAINER_ENABLED", True)
 
-# Sandbox backend selector: 'docker' (default) or 'bwrap' (Linux-only, bubblewrap).
+# Sandbox backend selector: 'docker' (default), 'podman', or 'bwrap'
+# (Linux-only, bubblewrap).
+# 'podman' uses the same OCI container model as Docker but through the
+# daemonless, usually rootless Podman CLI — suited for hosts that cannot or do
+# not want to run a Docker daemon. Containers, labels, and mounts are identical
+# to the Docker backend, and it shares its container pool implementation.
 # 'bwrap' runs each command in a lightweight namespace sandbox (no daemon/image) —
 # suited for small VPS deployments without Docker.
 SANDBOX_BACKEND = os.getenv("SANDBOX_BACKEND", "docker").strip().lower()
+# Container image used when SANDBOX_BACKEND=podman. Rootless Podman resolves
+# locally built images under the `localhost/` prefix, so building the sandbox
+# image with `podman build -t evonic-sandbox:latest docker/tools/` yields
+# `localhost/evonic-sandbox:latest` (the default below). Set this explicitly
+# when the image lives in a different registry/tag.
+SANDBOX_PODMAN_IMAGE = os.getenv(
+    "SANDBOX_PODMAN_IMAGE", "localhost/evonic-sandbox:latest").strip()
 # Opt-in virtual-memory ulimit (MB) for bwrap sandboxes; 0 disables. Hard cgroup
 # limits (systemd-run --scope) are a follow-up.
 SANDBOX_BWRAP_ULIMIT_V_MB = _get_env_int("SANDBOX_BWRAP_ULIMIT_V_MB", 0, min_val=0, max_val=65536)
 
-# SSH backend configuration (used by sshc tool / SSHBackend)
+# SSH backend configuration (used by RemoteWorkplace / portals / SSHBackend)
 SSH_DEFAULT_TIMEOUT = _get_env_int("SSH_DEFAULT_TIMEOUT", 30, min_val=1, max_val=3600)   # seconds per command
 SSH_IDLE_TIMEOUT = _get_env_int("SSH_IDLE_TIMEOUT", 1800, min_val=1, max_val=43200)       # 30 min idle disconnect
+# A broken host must fail loudly in seconds, not sit on the kernel's TCP
+# retransmit budget (~130 s) before the tool returns.  Paramiko's timeout
+# covers TCP connect + banner + auth; 5 s is enough for a tailnet host that is
+# actually up and keeps a failed turn well under the 10 s budget.
+SSH_CONNECT_TIMEOUT = _get_env_int("SSH_CONNECT_TIMEOUT", 5, min_val=1, max_val=300)
+# How long a cached "sandbox image is/isn't present" answer is trusted.  A
+# positive answer is re-checked on this TTL; a negative one sooner, so a manual
+# build is picked up without restarting the platform.
+SANDBOX_IMAGE_CHECK_TTL = _get_env_int("SANDBOX_IMAGE_CHECK_TTL", 60, min_val=1, max_val=3600)
+SANDBOX_IMAGE_CHECK_TIMEOUT = _get_env_int(
+    "SANDBOX_IMAGE_CHECK_TIMEOUT", 5, min_val=1, max_val=60)
 
 # Tunnel Workplace connector relay (WebSocket server for Evonet)
 CONNECTOR_WS_HOST = os.getenv("CONNECTOR_WS_HOST", "0.0.0.0")
@@ -290,7 +338,10 @@ EVAL_MAX_TOOL_ITERATIONS = _get_env_int("EVAL_MAX_TOOL_ITERATIONS", 30, min_val=
 # Bounded continuation budget for an active `/goal` (see backend.goal_runtime).
 # Keeps an unfinished or impossible goal from looping the agent forever.
 AGENT_MAX_GOAL_NUDGES = _get_env_int("AGENT_MAX_GOAL_NUDGES", 5, min_val=0, max_val=50)
-AGENT_MAX_TOOL_RESULT_CHARS = _get_env_int("AGENT_MAX_TOOL_RESULT_CHARS", 8000, min_val=1, max_val=1_048_576)
+# Hard cap on a single tool result injected into the LLM context. Above this the
+# runtime truncates (RTK first tries to compress). 25000 keeps medium-sized JSON
+# listings and listings-with-schemas intact instead of cutting them mid-structure.
+AGENT_MAX_TOOL_RESULT_CHARS = _get_env_int("AGENT_MAX_TOOL_RESULT_CHARS", 25000, min_val=1, max_val=1_048_576)
 # Stream the model's reasoning to the browser live (OpenAI-compatible endpoints). Set AGENT_STREAM_THINKING=0 to fall back to one non-streaming call per step.
 AGENT_STREAM_THINKING = _get_env_bool("AGENT_STREAM_THINKING", True)
 # Maximum time the agent loop waits for each parallel tool, measured from
@@ -338,9 +389,9 @@ TOOL_COMPRESSION_VERBOSE = _get_env_bool("RTK_VERBOSE", False)
 LONG_RUNNING_GUARD_ENABLED = _get_env_bool("LR_GUARD_DISABLED", False, invert=True)
 
 # Root filesystem scan guard -- True unless RFS_GUARD_DISABLED=1 (env var force-disables).
-# When enabled, root scans (`find /`, `tree /`) return requires_approval instead of
-# running immediately, because a full-root scan is a performance hazard that can stall
-# the turn. This guard lives OUTSIDE the safety pipeline (see backend/tools/bash.py) --
+# When enabled, root scans (`find /`, `tree /`) are auto-rejected (no approval prompt)
+# so the agent explores a narrower path instead, because a full-root scan is a
+# performance hazard that can stall the turn. This guard lives OUTSIDE the safety pipeline (see backend/tools/bash.py) --
 # it is a performance control, not a trust decision -- so the per-agent "Safety Checker"
 # toggle (safety_checker_enabled) does NOT affect it. In addition to the env var, the
 # DB setting root_fs_scan_guard_enabled can override this at runtime via the

@@ -93,7 +93,7 @@
 
                 <!-- Trigger Config -->
                 <div id="trigger-date-fields">
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Run Date</label>
+                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Run Date <span id="f-run-date-tz" class="text-xs font-normal text-gray-400 dark:text-gray-500"></span></label>
                     <input id="f-run-date" type="datetime-local" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-200 focus:border-indigo-400 outline-none">
                 </div>
                 <div id="trigger-interval-fields" class="hidden">
@@ -167,13 +167,42 @@
 <script>
 function esc(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
 
+// Detect the user's browser timezone (IANA name, e.g. "Asia/Jakarta").
+function getUserTimezone() {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || null; }
+    catch (e) { return null; }
+}
+const USER_TIMEZONE = getUserTimezone();
+
+// Parse an ISO timestamp for display in the user's local timezone.
+// The API returns offset-aware ISO strings (e.g. "2026-11-03T21:00:00+07:00"),
+// so `new Date()` converts them to the browser's timezone. A value without an
+// explicit offset can only be a legacy/local wall-clock value and is treated
+// as browser-local — never as UTC, which used to shift every time by the
+// server's UTC offset.
+function parseDate(iso) {
+    if (!iso) return null;
+    const s = String(iso).trim();
+    if (!s) return null;
+    let d = new Date(s);
+    if (isNaN(d.getTime())) d = new Date(s.replace(' ', 'T')); // last-resort fallback
+    return isNaN(d.getTime()) ? null : d;
+}
+
 function fmtDate(iso) {
     if (!iso) return '<span class="text-gray-300 dark:text-gray-500">-</span>';
+    const d = parseDate(iso);
+    if (!d) return esc(iso);
     try {
-        const d = new Date(iso);
-        return d.toLocaleString('id-ID', {day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
+        return d.toLocaleString('id-ID', {day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',timeZoneName:'short'});
     } catch { return esc(iso); }
 }
+
+// Surface the detected timezone next to the Run Date field.
+(function initTimezoneHint() {
+    const el = document.getElementById('f-run-date-tz');
+    if (el) el.textContent = USER_TIMEZONE ? `(${USER_TIMEZONE})` : '';
+})();
 
 function triggerLabel(s) {
     const c = s.trigger_config;
@@ -340,12 +369,25 @@ function openCreateModal() {
     onActionTypeChange();
 }
 
+// Convert a stored run_date (offset-aware ISO) into a value suitable for an
+// <input type="datetime-local">, expressed in the user's local timezone.
 function toDatetimeLocal(iso) {
     if (!iso) return '';
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return String(iso).slice(0, 16);
+    const d = parseDate(iso);
+    if (!d) return String(iso).slice(0, 16);
     const pad = n => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// Convert a local datetime-local value into an offset-aware UTC ISO string.
+// The backend stores exactly what it receives, so sending an explicit instant
+// ("...Z") guarantees the job fires at the wall-clock time the user picked,
+// regardless of the server's own timezone.
+function toUtcIso(localValue) {
+    if (!localValue) return localValue;
+    const d = new Date(localValue);
+    if (isNaN(d.getTime())) return localValue;
+    return d.toISOString();
 }
 
 async function openEditModal(id) {
@@ -446,7 +488,7 @@ async function createSchedule() {
     if (triggerType === 'date') {
         const v = document.getElementById('f-run-date').value;
         if (!v) return alert('Run date is required');
-        triggerConfig = {run_date: v.replace('T', 'T')};
+        triggerConfig = {run_date: toUtcIso(v)};
     } else if (triggerType === 'interval') {
         const val = parseInt(document.getElementById('f-interval-value').value);
         const unit = document.getElementById('f-interval-unit').value;

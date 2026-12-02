@@ -40,6 +40,11 @@ def test_fresh_database_has_endpoint_registry_ledger_and_additive_fields():
     assert set(ledger) == {
         "registry_endpoint_v1_provider_fields",
         "registry_endpoint_v1_model_capabilities",
+        "registry_endpoint_v1_model_provenance_backfill",
+        "model_type_split_v1",
+        "dmss_endpoint_to_model_v1",
+        "hmads_git_staging_user_rules_v1",
+        "builtin_decision_model_dedup_v1",
     }
     assert ledger["registry_endpoint_v1_provider_fields"]["precondition"] == "provider connection columns present"
 
@@ -55,7 +60,11 @@ def test_builtin_liquidai_d1_3b_model_is_selectable_without_connection_data():
     assert model["base_url"] == model["api_key"] == ""
     assert model["api_format"] == "systemone"
     assert model["context_window"] == 32768
-    assert model["vision_supported"] is True
+    assert model["type"] == "decision"
+    assert model["vision_supported"] is False
+    # Its SystemOne provider ships endpoint-less, ready for the operator to fill in.
+    provider = db.get_provider("systemone")
+    assert (provider["endpoint"], provider["adapter_key"]) == ("", "systemone.questions.v1")
     assert model["capabilities"] == {
         "version": "model-capabilities/v1",
         "operations": {"decision": "verified", "strict_output": "verified"},
@@ -96,13 +105,15 @@ def test_upgrade_migration_is_idempotent_and_normalizes_legacy_rows():
 
     model = db.get_model_by_id("legacy/model")
     assert model["legacy_override_provenance"] == "legacy_model_override"
+    # Decision-capable and unused for chat: it becomes a decision model.
+    assert model["type"] == "decision"
     assert model["capabilities"]["version"] == "model-capabilities/v1"
     assert model["capabilities"]["operations"]["decision"] == "advertised"
     assert model["capabilities"]["schema_versions"] == ["decision-schema/v1"]
 
     with db._connect() as conn:
         ledger_count = conn.execute("SELECT COUNT(*) FROM registry_migration_ledger").fetchone()[0]
-    assert ledger_count == 2
+    assert ledger_count == 7
 
     # Legacy override stays operational through the compatibility resolver only.
     config = db.resolve_model_config(model)
@@ -192,18 +203,36 @@ def test_legacy_model_format_override_still_routes_until_deprecated():
     assert config["api_format"] == "ollama"
 
 
-def test_new_models_cannot_set_connection_overrides_and_capabilities_are_validated(client):
+def test_models_can_override_connection_source_but_not_credentials_and_capabilities_are_validated(client):
     from models.db import db
 
     provider_id = db.create_provider({
         "id": "api-provider", "name": "API Provider", "endpoint": "https://api.example.invalid/v1",
         "adapter_key": "openai.chat_completions.v1",
     })
-    overridden = client.post("/api/models", json={
-        "name": "Bad", "type": "remote", "provider": provider_id, "model_name": "bad", "base_url": "https://override.invalid",
+    credentials = client.post("/api/models", json={
+        "name": "Bad", "type": "remote", "provider": provider_id, "model_name": "bad", "api_key": "secret",
     })
-    assert overridden.status_code == 400
-    assert "inherit endpoint" in overridden.get_json()["error"]
+    assert credentials.status_code == 400
+    assert "credentials" in credentials.get_json()["error"]
+
+    bad_url = client.post("/api/models", json={
+        "name": "Bad URL", "type": "llm", "provider": provider_id, "model_name": "bad-url", "base_url": "ftp://x",
+    })
+    assert bad_url.status_code == 400
+
+    overridden = client.post("/api/models", json={
+        "name": "Override", "type": "llm", "provider": provider_id, "model_name": "override", "base_url": " https://override.invalid/v1/ ",
+    })
+    assert overridden.status_code == 200
+    override_id = overridden.get_json()["model_id"]
+    assert db.get_model_by_id(override_id)["base_url"] == "https://override.invalid/v1"
+    assert db.resolve_model_config(db.get_model_by_id(override_id))["base_url"] == "https://override.invalid/v1"
+
+    cleared = client.put(f"/api/models/{override_id}", json={"base_url": ""})
+    assert cleared.status_code == 200
+    assert not db.get_model_by_id(override_id)["base_url"]
+    assert db.resolve_model_config(db.get_model_by_id(override_id))["base_url"] == "https://api.example.invalid/v1"
 
     invalid = client.post("/api/models", json={
         "name": "Bad capability", "type": "remote", "provider": provider_id, "model_name": "bad-capability",
@@ -212,12 +241,20 @@ def test_new_models_cannot_set_connection_overrides_and_capabilities_are_validat
     assert invalid.status_code == 400
     assert invalid.get_json()["code"] == "invalid_capability"
 
+    unknown_type = client.post("/api/models", json={
+        "name": "Bad type", "type": "private-network", "provider": provider_id, "model_name": "bad-type",
+    })
+    assert unknown_type.status_code == 400
+
     created = client.post("/api/models", json={
-        "name": "Good", "type": "private-network", "provider": provider_id, "model_name": "good",
+        "name": "Good", "type": "llm", "provider": provider_id, "model_name": "good",
         "capabilities": CANONICAL_CAPABILITIES,
     })
     assert created.status_code == 200
-    assert db.get_model_by_id(created.get_json()["model_id"])["capabilities"] == CANONICAL_CAPABILITIES
+    # An LLM never carries decision operations; capabilities follow the type.
+    assert db.get_model_by_id(created.get_json()["model_id"])["capabilities"] == {
+        **CANONICAL_CAPABILITIES, "operations": {"chat": "verified"}, "schema_versions": [],
+    }
 
 
 def test_provider_api_redacts_credentials_and_model_delete_reports_soft_references(client):
@@ -247,3 +284,217 @@ def test_provider_api_redacts_credentials_and_model_delete_reports_soft_referenc
     references = response.get_json()["affected_references"]
     assert "model_id:test_super_agent" in references["agents"]
     assert "agent.task_complexity" in references["profiles"]
+
+
+def _rerun_registry_migrations(*migration_ids):
+    from models.db import db
+
+    with db._connect() as conn:
+        conn.executemany("DELETE FROM registry_migration_ledger WHERE migration_id = ?",
+                         [(m,) for m in migration_ids])
+        conn.commit()
+    db._init_tables()
+    db.invalidate_settings_cache()
+
+
+def test_type_split_keeps_chat_models_and_moves_profiles_to_a_decision_copy():
+    from models.db import db
+
+    decision_caps = json.dumps({**CANONICAL_CAPABILITIES, "operations": {"chat": "verified", "decision": "advertised", "strict_output": "advertised"}})
+    with db._connect() as conn:
+        conn.execute("INSERT INTO llm_models (id, name, type, provider, model_name, capabilities) "
+                     "VALUES ('mixed/m', 'Mixed', 'remote', 'mixed', 'm', ?)", (decision_caps,))
+        conn.execute("INSERT INTO llm_models (id, name, type, provider, model_name, capabilities) "
+                     "VALUES ('plain/m', 'Plain', 'local', 'plain', 'm', '{}')")
+        conn.execute("UPDATE agents SET model_id = 'mixed/m' WHERE id = 'test_super_agent'")
+        conn.execute("INSERT INTO decision_profiles (profile_key, display_name, schema_version, policy_version, "
+                     "schema_json, primary_model_id, timeout_ms) VALUES ('application.mixed', 'Mixed', "
+                     "'decision-schema/v1', 'p/v1', '{}', 'mixed/m', 1000)")
+        conn.commit()
+
+    _rerun_registry_migrations("model_type_split_v1")
+
+    mixed, plain = db.get_model_by_id("mixed/m"), db.get_model_by_id("plain/m")
+    assert (mixed["type"], plain["type"]) == ("llm", "llm")
+    assert "decision" not in mixed["capabilities"]["operations"]
+    copy = db.get_model_by_id("mixed/m-decision")
+    assert copy["type"] == "decision"
+    assert db.get_decision_profile("application.mixed")["primary_model_id"] == "mixed/m-decision"
+
+
+def test_dmss_endpoint_moves_into_a_systemone_provider_and_model(monkeypatch):
+    from models.db import db
+
+    monkeypatch.delenv("DECIM_SAFETY_SYSTEMONE_ENDPOINT", raising=False)
+    db.set_setting("decim_safety.provider", "systemone")
+    db.set_setting("decim_safety.provider_endpoint", "https://s1.example.invalid/decide")
+
+    _rerun_registry_migrations("dmss_endpoint_to_model_v1")
+
+    assert db.get_setting("decim_safety.model_id") == "systemone/LiquidAI-d1-3B"
+    assert db.get_setting("decim_safety.provider_endpoint", None) is None
+    assert db.get_setting("decim_safety.provider", None) is None
+    route = db.resolve_model_route("systemone/LiquidAI-d1-3B")
+    assert route.provider.endpoint == "https://s1.example.invalid/decide"
+    assert route.provider.adapter_key.value == "systemone.questions.v1"
+
+
+def test_dmss_endpoint_gets_its_own_provider_when_systemone_points_elsewhere(monkeypatch):
+    from models.db import db
+
+    monkeypatch.delenv("DECIM_SAFETY_SYSTEMONE_ENDPOINT", raising=False)
+    db.update_provider("systemone", {"endpoint": "https://other.example.invalid/decide"})
+    db.set_setting("decim_safety.provider_endpoint", "https://s1.example.invalid/decide")
+
+    _rerun_registry_migrations("dmss_endpoint_to_model_v1")
+
+    model_id = db.get_setting("decim_safety.model_id")
+    assert model_id == "systemone-dmss/LiquidAI-d1-3B"
+    assert db.get_model_by_id(model_id)["type"] == "decision"
+    assert db.resolve_model_route(model_id).provider.endpoint == "https://s1.example.invalid/decide"
+    assert db.get_provider("systemone")["endpoint"] == "https://other.example.invalid/decide"
+
+
+def test_decision_model_without_provider_endpoint_reports_the_real_cause():
+    from backend.tools.lib.decision_runtime import DecisionRuntime, RuntimeRequest
+    from models.db import db
+
+    db.create_decision_profile({
+        "profile_key": "application.unconfigured", "display_name": "Unconfigured", "enabled": True,
+        "mode": "shadow", "primary_model_id": "systemone/LiquidAI-d1-3B", "timeout_ms": 1000,
+        "retry_limit": 0, "minimum_confidence": 0.5, "policy_version": "p/v1", "schema_version": "decision-schema/v1",
+        "schema": {"version": "decision-schema/v1", "fields": [{"key": "approved", "kind": "boolean"}]},
+    })
+    result = DecisionRuntime(db).invoke(RuntimeRequest(
+        profile_key="application.unconfigured", profile_version="p/v1", input_context={"x": 1}))
+    assert result.error.code.value == "provider_unavailable"
+    assert "provider 'systemone'" in result.error.message
+    assert "base_url" not in result.error.message
+
+
+def test_provenance_backfill_step_marks_overrides_and_is_idempotent():
+    from models.db import db
+
+    with db._connect() as conn:
+        conn.execute("INSERT INTO providers (id, name, type) VALUES ('bp', 'BP', 'remote')")
+        conn.execute(
+            "INSERT INTO llm_models (id, name, type, provider, base_url, model_name, legacy_override_provenance) "
+            "VALUES ('bp/override', 'Override', 'llm', 'bp', 'http://override.example.invalid/v1', 'o', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO llm_models (id, name, type, provider, base_url, model_name, legacy_override_provenance) "
+            "VALUES ('bp/plain', 'Plain', 'llm', 'bp', '', 'p', 'legacy_model_override')"
+        )
+        cursor = conn.cursor()
+        first = db._migrate_model_provenance_backfill(cursor)
+        second = db._migrate_model_provenance_backfill(cursor)
+        provenance = {
+            row[0]: row[1] or ""
+            for row in conn.execute("SELECT id, legacy_override_provenance FROM llm_models")
+        }
+
+    assert first["rows_fixed"] >= 1
+    assert first["precondition"] == "model connection and provenance columns present"
+    assert second["rows_fixed"] == 0
+    assert provenance["bp/override"] == "legacy_model_override"
+    # A stale mark on a row without a connection override is cleared.
+    assert provenance["bp/plain"] == ""
+
+
+def test_create_and_update_model_keep_override_provenance_truthful():
+    from models.db import db
+
+    with db._connect() as conn:
+        conn.execute("INSERT INTO providers (id, name, type, endpoint) VALUES ('pv', 'PV', 'remote', 'https://provider.example.invalid/v1')")
+
+    override_id = db.create_model({
+        "name": "Override Model", "type": "llm", "provider": "pv", "model_name": "override",
+        "base_url": "http://override.example.invalid/v1",
+    })
+    inherited_id = db.create_model({
+        "name": "Inherited Model", "type": "llm", "provider": "pv", "model_name": "inherited",
+    })
+
+    assert db.get_model_by_id(override_id)["legacy_override_provenance"] == "legacy_model_override"
+    assert db.get_model_by_id(inherited_id)["legacy_override_provenance"] is None
+
+    db.update_model(override_id, {"base_url": ""})
+    assert db.get_model_by_id(override_id)["legacy_override_provenance"] is None
+
+    db.update_model(inherited_id, {"base_url": "http://override.example.invalid/v2"})
+    assert db.get_model_by_id(inherited_id)["legacy_override_provenance"] == "legacy_model_override"
+
+
+def _dedup_ledger_details():
+    """Details recorded by the superseded-builtin retirement step, if it ran."""
+    from models.db import db
+
+    with db._connect() as conn:
+        row = conn.execute(
+            "SELECT details FROM registry_migration_ledger WHERE migration_id = ?",
+            ("builtin_decision_model_dedup_v1",),
+        ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _add_systemone_decision_row():
+    """Register an operator-supplied decision model next to the builtin seed."""
+    from models.db import db
+
+    db.create_model({
+        "name": "Nimble-9B-v3", "type": "decision", "provider": "systemone",
+        "model_name": "nimble-9b-v3", "enabled": 1,
+    })
+
+
+def test_builtin_decision_model_stays_enabled_without_a_replacement():
+    from models.db import db
+
+    assert _dedup_ledger_details() == {"disabled": None, "reason": "no_successor"}
+    assert db.get_model_by_id("systemone/LiquidAI-d1-3B")["enabled"] == 1
+
+
+def test_unreferenced_builtin_decision_model_is_retired_for_a_referenced_successor():
+    from models.db import db
+
+    _add_systemone_decision_row()
+    db.set_setting("decim_safety.model_id", "systemone/nimble-9b-v3")
+
+    _rerun_registry_migrations("builtin_decision_model_dedup_v1")
+
+    assert db.get_model_by_id("systemone/LiquidAI-d1-3B")["enabled"] == 0
+    assert db.get_model_by_id("systemone/nimble-9b-v3")["enabled"] == 1
+    assert _dedup_ledger_details() == {
+        "disabled": "systemone/LiquidAI-d1-3B",
+        "successor": "systemone/nimble-9b-v3",
+    }
+
+
+def test_referenced_builtin_decision_model_is_never_retired():
+    from models.db import db
+
+    _add_systemone_decision_row()
+    db.set_setting("decim_safety.model_id", "systemone/nimble-9b-v3")
+    db.create_decision_profile({
+        "profile_key": "safety.builtin", "display_name": "Builtin", "enabled": True,
+        "mode": "shadow", "primary_model_id": "systemone/LiquidAI-d1-3B", "timeout_ms": 1000,
+        "retry_limit": 0, "minimum_confidence": 0.5, "policy_version": "p/v1",
+        "schema_version": "decision-schema/v1",
+        "schema": {"version": "decision-schema/v1", "fields": [{"key": "approved", "kind": "boolean"}]},
+    })
+
+    _rerun_registry_migrations("builtin_decision_model_dedup_v1")
+
+    assert db.get_model_by_id("systemone/LiquidAI-d1-3B")["enabled"] == 1
+    assert _dedup_ledger_details() == {"disabled": None, "reason": "seed_referenced"}
+
+
+def test_unreferenced_successor_does_not_retire_the_builtin():
+    from models.db import db
+
+    _add_systemone_decision_row()  # registered but wired to nothing
+
+    _rerun_registry_migrations("builtin_decision_model_dedup_v1")
+
+    assert db.get_model_by_id("systemone/LiquidAI-d1-3B")["enabled"] == 1
+    assert _dedup_ledger_details() == {"disabled": None, "reason": "no_successor"}

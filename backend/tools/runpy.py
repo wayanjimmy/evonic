@@ -4,7 +4,7 @@ runpy — Python code execution via the active execution backend.
 The backend is resolved per-session from the backend registry:
   - Default: DockerBackend (sandboxed Docker container, shared with bash)
   - If sandbox_enabled=0: LocalBackend (direct host subprocess)
-  - If sshc is connected: SSHBackend (remote server)
+  - If a remote workplace is active: RemoteWorkplaceBackend/SSHBackend (remote server)
 
 New backends (E2B, etc.) plug in without changing this file.
 """
@@ -13,6 +13,7 @@ New backends (E2B, etc.) plug in without changing this file.
 # imported from here. Keeps backwards compatibility.
 from backend.tools.lib.agent_env import build_agent_env
 from backend.tools.lib.exec_backend import registry, validate_env_keys, truncate
+from backend.tools.lib.shell_path import ensure_path_env
 
 # Keep these names importable from runpy for any code that imported them before
 _validate_env_keys = validate_env_keys
@@ -142,6 +143,8 @@ def execute(agent_context: dict, args: dict) -> dict:
     # Dispatch to active backend
     # ------------------------------------------------------------------
     backend = registry.get_backend(session_id, agent_context)
+    # SSH/Evonet: resolve the host's real PATH once (non-login `bash -s` misses it).
+    env = ensure_path_env(agent_context, backend, env)
     result = backend.run_python(code, timeout, env)
 
     # Best-effort lifecycle disposition for Decim telemetry (internal only).
@@ -241,7 +244,8 @@ def test_execute():
     passed += 1
 
     print('Test 10: /workspace mount is accessible')
-    r = execute(agent, {'code': 'import os; files = os.listdir("/workspace"); print(len(files))'})
+    # An agent without a workspace gets an empty private dir, so create a file to count.
+    r = execute(agent, {'code': 'import os; open("/workspace/.selftest", "w").close(); files = os.listdir("/workspace"); os.remove("/workspace/.selftest"); print(len(files))'})
     assert r.get('exit_code') == 0, r
     count = int(r['stdout'].strip())
     assert count > 0, f'Expected files in /workspace, got {count}'

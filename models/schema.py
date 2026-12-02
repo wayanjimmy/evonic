@@ -4,12 +4,29 @@ import shutil
 import json
 import config
 
+# Tool ids that were renamed: old id -> new id. Assignments are moved on startup
+# and by `evonic doctor --fix`. Retired ids that have no successor need no entry:
+# the doctor's orphaned-tool check removes them.
+# TODO(cleanup): drop an entry once every install has run past the release that
+# renamed the tool (check CHANGELOG), and this whole table once it is empty.
+LEGACY_TOOL_IDS = {
+    'ask_user_question': 'ask_user',  # renamed in the ask_user simplification
+}
+
 
 def _migrate_db_to_subdir(target_path: str):
     """Move evonic.db (or legacy evaluation.db) from project root to db/ subdir on first run after upgrade."""
     root_db = os.path.join(config.BASE_DIR, "evaluation.db")
     if os.path.isfile(root_db) and not os.path.isfile(target_path):
         shutil.move(root_db, target_path)
+
+
+def _has_fallback_chain(cursor) -> bool:
+    """True when decision_profiles has the fallback chain column (older databases may not yet)."""
+    try:
+        return "fallback_model_ids_json" in {row[1] for row in cursor.execute("PRAGMA table_info(decision_profiles)")}
+    except Exception:
+        return False
 
 
 class SchemaMixin:
@@ -345,6 +362,36 @@ class SchemaMixin:
             except sqlite3.OperationalError:
                 pass
 
+            # Absolute point scoring columns
+            for table, column, decl in (
+                ('individual_test_results', 'max_points', 'REAL'),
+                ('individual_test_results', 'points', 'REAL'),
+                ('individual_test_results', 'weight', 'REAL'),
+                ('individual_test_results', 'evaluator_id', 'TEXT'),
+                ('individual_test_results', 'definition_hash', 'TEXT'),
+                ('evaluation_runs', 'total_points', 'REAL'),
+                ('evaluation_runs', 'max_points', 'REAL'),
+                ('evaluation_runs', 'tests_run', 'INTEGER'),
+                ('evaluation_runs', 'test_set_hash', 'TEXT'),
+            ):
+                try:
+                    cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                except sqlite3.OperationalError:
+                    pass
+
+            # level_scores used a plain INSERT, so resume left duplicates behind
+            cursor.execute("""
+                DELETE FROM level_scores WHERE id NOT IN (
+                    SELECT MAX(id) FROM level_scores GROUP BY run_id, domain, level
+                )
+            """)
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_level_scores_unique "
+                "ON level_scores(run_id, domain, level)"
+            )
+
+            self._backfill_points(cursor)
+
             # ==================== Agentic Platform Tables ====================
 
             # Agents table
@@ -387,7 +434,6 @@ class SchemaMixin:
                 ("send_file_allowed_path_regex", "TEXT DEFAULT ''"),
                 ("audio_enabled", "BOOLEAN DEFAULT 0"),
                 ("video_enabled", "BOOLEAN DEFAULT 0"),
-                ("enable_atg", "BOOLEAN DEFAULT 0"),
                 ("enable_cmp", "BOOLEAN DEFAULT 0"),
                 # dm_only: agent hanya melayani pesan pribadi (DM); pesan grup ditolak.
                 ("dm_only", "INTEGER DEFAULT 0"),
@@ -395,6 +441,10 @@ class SchemaMixin:
                 # allowed list is a JSON array of workplace ids (empty = any).
                 ("workplace_switch_enabled", "INTEGER DEFAULT 0"),
                 ("workplace_switch_allowed", "TEXT"),
+                # reasoning_effort: per-agent override of the model's
+                # reasoning_effort ("low"|"medium"|"high"|"max"). NULL inherits
+                # the model value, which itself may be NULL (provider default).
+                ("reasoning_effort", "TEXT"),
             ]:
                 try:
                     cursor.execute(f"ALTER TABLE agents ADD COLUMN {col} {defn}")
@@ -724,7 +774,8 @@ class SchemaMixin:
 
             # ==================== Decim Safety telemetry ====================
             # Sanitized comparison evidence only: never raw command text,
-            # agent context, environment values, or provider transport details.
+            # agent context (beyond the agent id), environment values, or
+            # provider transport details.
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS decim_safety_events (
                     id TEXT PRIMARY KEY,
@@ -759,9 +810,12 @@ class SchemaMixin:
                     correlation_id TEXT,
                     expires_at TEXT,
                     detection_type TEXT,
-                    detection_command TEXT
+                    detection_command TEXT,
+                    agent_id TEXT,
+                    hmads_duration_ms INTEGER
                 )
             """)
+            self._migrate_decim_safety_events(cursor)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decim_events_occurred ON decim_safety_events(occurred_at)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decim_events_unsafe ON decim_safety_events(final_unsafe)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decim_events_epoch ON decim_safety_events(telemetry_epoch)")
@@ -936,6 +990,7 @@ class SchemaMixin:
                     timeout INTEGER DEFAULT 60,
                     thinking BOOLEAN DEFAULT 0,
                     thinking_budget INTEGER DEFAULT 0,
+                    reasoning_effort TEXT DEFAULT NULL,
                     temperature REAL DEFAULT NULL,
                     enabled BOOLEAN DEFAULT 1,
                     is_default BOOLEAN DEFAULT 0,
@@ -1004,6 +1059,14 @@ class SchemaMixin:
             except sqlite3.OperationalError:
                 pass
 
+            # Migration: add reasoning_effort column to llm_models if missing.
+            # NULL/empty means "provider default": only OpenAI-format payloads
+            # forward an explicit value, so providers keep their own default.
+            try:
+                cursor.execute("ALTER TABLE llm_models ADD COLUMN reasoning_effort TEXT DEFAULT NULL")
+            except sqlite3.OperationalError:
+                pass
+
             # One-shot migration: rewrite model ids to 'provider/model_name'
             # format (v2). Old ids are kept in legacy_id so stale references
             # still resolve via get_model_by_id. Guarded by a marker so later
@@ -1041,6 +1104,7 @@ class SchemaMixin:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_tests_domain ON tests(domain_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_tests_level ON tests(domain_id, level)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_level_scores_run ON level_scores(run_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_test_results_run ON test_results(run_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_individual_results_run ON individual_test_results(run_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_individual_results_test ON individual_test_results(test_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_channels_agent ON channels(agent_id)")
@@ -1189,6 +1253,21 @@ class SchemaMixin:
                 cursor.execute("ALTER TABLE agents ADD COLUMN help_enabled BOOLEAN DEFAULT 1")
             except sqlite3.OperationalError:
                 pass
+            # TODO(cleanup): obsolete once no install can still be upgrading from the
+            # ask_user plugin; remove this block (and the unit test for it) then.
+            # Migration: ask_user moved from a plugin into core, gated per agent
+            # (1 = the agent gets ask_user). The first time the column is
+            # added, drop the plugin's enable setting.
+            try:
+                cursor.execute("ALTER TABLE agents ADD COLUMN ask_user_enabled BOOLEAN DEFAULT 1")
+                cursor.execute("DELETE FROM app_settings WHERE key = 'plugin_enabled:ask_user'")
+            except sqlite3.OperationalError:
+                pass
+            # Migration: move assignments of renamed tools to their new id
+            # TODO(cleanup): obsolete together with LEGACY_TOOL_IDS entries; remove when it is empty.
+            for old_id, new_id in LEGACY_TOOL_IDS.items():
+                cursor.execute("UPDATE OR IGNORE agent_tools SET tool_id = ? WHERE tool_id = ?", (new_id, old_id))
+                cursor.execute("DELETE FROM agent_tools WHERE tool_id = ?", (old_id,))
 
             # Migration: relax connector_token NOT NULL so NULL is allowed before pairing completes
             try:
@@ -1225,6 +1304,13 @@ class SchemaMixin:
                 cursor.execute("ALTER TABLE tunnel_connectors ADD COLUMN ip_addresses TEXT")
             except sqlite3.OperationalError:
                 pass
+
+            # Migration: persistent client device id (Evonet join-token enrollment)
+            try:
+                cursor.execute("ALTER TABLE tunnel_connectors ADD COLUMN device_id TEXT")
+            except sqlite3.OperationalError:
+                pass
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_tunnel_connectors_device ON tunnel_connectors(device_id)")
 
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_workplaces_type ON workplaces(type)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_tunnel_connectors_workplace ON tunnel_connectors(workplace_id)")
@@ -1360,6 +1446,38 @@ class SchemaMixin:
                 "ON user_escalations(originating_session_id, status, created_at)"
             )
 
+            # Flags on disposable sessions: never remembered, removed after a time (see mixins/session_flags.py).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS session_flags (
+                    session_id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    no_memory INTEGER NOT NULL DEFAULT 0,
+                    expires_at REAL,
+                    created_at REAL NOT NULL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_session_flags_expiry ON session_flags(expires_at)")
+
+            # Detached background jobs, kept across restarts (see mixins/background_jobs.py).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS background_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    session_name TEXT,
+                    log_file TEXT,
+                    pid_file TEXT,
+                    command TEXT,
+                    kind TEXT,
+                    pgrep_pattern TEXT,
+                    backend_ctx TEXT,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    exit_code INTEGER,
+                    started_at REAL,
+                    finished_at REAL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_background_jobs_session ON background_jobs(session_id)")
+
             # ==================== System Alerts Table ====================
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS system_alerts (
@@ -1418,6 +1536,14 @@ class SchemaMixin:
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decision_profiles_enabled "
                            "ON decision_profiles(enabled, profile_key)")
+            # Optional example input_context, shown prefilled when the profile is opened in the Playground.
+            cursor.execute("PRAGMA table_info(decision_profiles)")
+            _profile_columns = {row[1] for row in cursor.fetchall()}
+            if "sample_input_json" not in _profile_columns:
+                cursor.execute("ALTER TABLE decision_profiles ADD COLUMN sample_input_json TEXT")
+            # Ordered fallback chain (JSON list); fallback_model_id mirrors its first entry.
+            if "fallback_model_ids_json" not in _profile_columns:
+                cursor.execute("ALTER TABLE decision_profiles ADD COLUMN fallback_model_ids_json TEXT")
 
             # Built-in agent profiles must be visible from a fresh installation,
             # even before an administrator has configured a Decision Models-capable
@@ -1454,9 +1580,9 @@ class SchemaMixin:
                 builtin_agent_profiles,
             )
 
-            # Decision Activity deliberately holds diagnostic metadata only. It
-            # never stores invocation contexts, policy metadata, credentials,
-            # raw provider content, candidates, or provider logits.
+            # Decision Activity holds diagnostic metadata and, unless switched off, the
+            # validated, secret-free input of each invocation (bounded; redactable). It never
+            # stores policy metadata, credentials, raw provider content, candidates, or logits.
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS decision_activity (
                     id TEXT PRIMARY KEY,
@@ -1481,6 +1607,13 @@ class SchemaMixin:
                     CHECK (attempts >= 0)
                 )
             """)
+            # The validated input of an invocation, kept so an event can be reproduced in the Playground.
+            # Recording is switchable (app setting decision_activity_record_input); see DecisionActivityMixin.
+            cursor.execute("PRAGMA table_info(decision_activity)")
+            existing_columns = {row[1] for row in cursor.fetchall()}
+            for column, decl in (("input_json", "TEXT"), ("input_status", "TEXT"), ("analysis_json", "TEXT")):
+                if column not in existing_columns:
+                    cursor.execute(f"ALTER TABLE decision_activity ADD COLUMN {column} {decl}")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decision_activity_time "
                            "ON decision_activity(created_at DESC, id DESC)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decision_activity_profile_time "
@@ -1498,7 +1631,12 @@ class SchemaMixin:
             # configure a compatible provider endpoint and credentials separately.
             self._seed_builtin_decision_models(cursor)
 
+            # Runs after the seed so the row exists, and only retires the seed
+            # when an operator-supplied successor already replaced it.
+            self._retire_superseded_builtin_decision_models(cursor)
             conn.commit()
+        # Registry migrations may rewrite decim_safety.* settings directly.
+        self.invalidate_settings_cache()
 
         # Migrate chat data from main DB to per-agent DBs
         self._migrate_chat_to_agent_dbs()
@@ -1508,6 +1646,61 @@ class SchemaMixin:
 
         # Populate session_index from per-agent chat DBs (idempotent one-time migration)
         self._populate_session_index()
+
+    # Additive columns introduced after the telemetry table shipped.  A database
+    # created by an older build never receives them from CREATE TABLE IF NOT
+    # EXISTS, so every read and write must have a migration here.  Missing
+    # ``detection_type``/``detection_command`` silently disabled the whole
+    # activity table (INSERT and SELECT both raised), which is why this list has
+    # to stay in sync with ``_EVENT_COLUMNS`` in
+    # ``backend/services/decim_safety_telemetry.py``.
+    _DECIM_EVENT_ADDED_COLUMNS = (
+        ("agent_id", "TEXT"),
+        ("hmads_duration_ms", "INTEGER"),
+        ("detection_type", "TEXT"),
+        ("detection_command", "TEXT"),
+    )
+
+    def _backfill_points(self, cursor):
+        """Give runs from before absolute scoring their points (idempotent).
+
+        Every weight was 1.0 back then, so max_points is the level and the
+        result matches what a fresh run would have stored.
+        """
+        from evaluator.points import run_set_hash
+
+        cursor.execute("""
+            UPDATE individual_test_results
+            SET weight = 1.0,
+                max_points = level,
+                points = COALESCE(score, 0) * level
+            WHERE max_points IS NULL
+        """)
+        cursor.execute("SELECT run_id FROM evaluation_runs WHERE test_set_hash IS NULL")
+        for (run_id,) in cursor.fetchall():
+            cursor.execute(
+                "SELECT test_id, definition_hash, points, max_points FROM individual_test_results "
+                "WHERE run_id = ? AND status != 'skipped'",
+                (run_id,),
+            )
+            rows = [{'test_id': r[0], 'definition_hash': r[1], 'points': r[2], 'max_points': r[3]}
+                    for r in cursor.fetchall()]
+            if not rows:
+                continue
+            cursor.execute(
+                "UPDATE evaluation_runs SET total_points = ?, max_points = ?, tests_run = ?, "
+                "test_set_hash = ? WHERE run_id = ?",
+                (sum(r['points'] or 0 for r in rows), sum(r['max_points'] or 0 for r in rows),
+                 len(rows), run_set_hash(rows), run_id),
+            )
+
+    def _migrate_decim_safety_events(self, cursor):
+        """Add telemetry columns that are absent from a pre-existing table."""
+        cursor.execute("PRAGMA table_info(decim_safety_events)")
+        existing = {row[1] for row in cursor.fetchall()}
+        for col, ddl in self._DECIM_EVENT_ADDED_COLUMNS:
+            if col not in existing:
+                cursor.execute(f"ALTER TABLE decim_safety_events ADD COLUMN {col} {ddl}")
 
     def _migrate_model_ids_v2(self, cursor):
         """One-shot rename of llm_models ids to 'provider/model_name' format.
@@ -1632,6 +1825,10 @@ class SchemaMixin:
         migrations = (
             ("registry_endpoint_v1_provider_fields", self._migrate_provider_endpoint_fields),
             ("registry_endpoint_v1_model_capabilities", self._migrate_model_capabilities),
+            ("registry_endpoint_v1_model_provenance_backfill", self._migrate_model_provenance_backfill),
+            ("model_type_split_v1", self._migrate_model_type_split),
+            ("dmss_endpoint_to_model_v1", self._migrate_dmss_endpoint_to_model),
+            ("hmads_git_staging_user_rules_v1", self._migrate_git_staging_to_user_rules),
         )
         for migration_id, migration in migrations:
             cursor.execute("SELECT 1 FROM registry_migration_ledger WHERE migration_id = ?", (migration_id,))
@@ -1683,10 +1880,13 @@ class SchemaMixin:
     def _seed_builtin_decision_models(self, cursor):
         """Make built-in decision-model metadata selectable without a connection.
 
-        Model rows are soft references to provider connections, so a catalog entry
-        can be installed before an operator configures its System One endpoint.
-        INSERT OR IGNORE preserves any administrator changes to an existing row.
+        The model and an endpoint-less SystemOne provider are installed so the
+        operator only has to fill in the endpoint under System > Models.
+        INSERT OR IGNORE preserves any administrator changes to existing rows.
         """
+        cursor.execute(
+            "INSERT OR IGNORE INTO providers (id, name, type, base_url, api_key, api_format, endpoint, adapter_key, connection_options) "
+            "VALUES ('systemone', 'SystemOne', 'remote', '', '', 'systemone', '', 'systemone.questions.v1', '{}')")
         capabilities = json.dumps({
             "version": "model-capabilities/v1",
             "operations": {
@@ -1709,7 +1909,7 @@ class SchemaMixin:
             (
                 "systemone/LiquidAI-d1-3B",
                 "LiquidAI d1-3B",
-                "remote",
+                "decision",
                 "systemone",
                 "",
                 "",
@@ -1722,12 +1922,101 @@ class SchemaMixin:
                 0,
                 3,
                 "systemone",
-                1,
+                0,
                 next_shortcode,
                 32768,
                 capabilities,
             ),
         )
+
+    def _retire_superseded_builtin_decision_models(self, cursor):
+        """Disable the seeded ``LiquidAI d1-3B`` row once another row replaced it.
+
+        ``_seed_builtin_decision_models`` uses ``INSERT OR IGNORE``, so the seed
+        row survives every boot. When an operator registers a decision model of
+        their own on the same provider instead of editing the seed, both rows
+        stay enabled and every picker shows two entries whose ids differ by a
+        single character (``systemone/LiquidAI-d1-3B`` vs
+        ``systemone/LiquidAI/d1-3B``). Ids are frozen at creation time (see
+        ``generate_model_id``), so the seed cannot be renamed into agreement.
+
+        The seed is disabled only when it is provably unused: nothing references
+        it and a *referenced* successor exists on the same provider. Installs
+        that still rely on the seed keep it enabled and selectable.
+        """
+        migration_id = "builtin_decision_model_dedup_v1"
+        already_applied = cursor.execute(
+            "SELECT 1 FROM registry_migration_ledger WHERE migration_id = ?",
+            (migration_id,),
+        ).fetchone()
+        if already_applied:
+            return
+
+        seed_id, provider_id = "systemone/LiquidAI-d1-3B", "systemone"
+        seed = cursor.execute(
+            "SELECT enabled FROM llm_models WHERE id = ?", (seed_id,)
+        ).fetchone()
+        if not seed or not seed[0]:
+            details = {"disabled": None, "reason": "seed_missing_or_disabled"}
+        elif self._model_is_referenced(cursor, seed_id):
+            # Someone deliberately selected the builtin: never take it away.
+            details = {"disabled": None, "reason": "seed_referenced"}
+        else:
+            successor = self._referenced_decision_successor(cursor, seed_id, provider_id)
+            if not successor:
+                details = {"disabled": None, "reason": "no_successor"}
+            else:
+                cursor.execute("UPDATE llm_models SET enabled = 0 WHERE id = ?", (seed_id,))
+                details = {"disabled": seed_id, "successor": successor}
+
+        cursor.execute(
+            "INSERT INTO registry_migration_ledger (migration_id, details) VALUES (?, ?)",
+            (migration_id, json.dumps(details, sort_keys=True)),
+        )
+
+    @staticmethod
+    def _model_is_referenced(cursor, model_id):
+        """True when a Decision Profile, setting, or agent still points at the model."""
+        chain = _has_fallback_chain(cursor)
+        if cursor.execute(
+            "SELECT 1 FROM decision_profiles "
+            "WHERE primary_model_id = ? OR fallback_model_id = ?"
+            + (" OR instr(COALESCE(fallback_model_ids_json, ''), ?) > 0" if chain else "") + " LIMIT 1",
+            (model_id, model_id) + ((json.dumps(model_id),) if chain else ()),
+        ).fetchone():
+            return True
+        if cursor.execute(
+            "SELECT 1 FROM app_settings WHERE value = ? LIMIT 1", (model_id,)
+        ).fetchone():
+            return True
+        agent_columns = {row[1] for row in cursor.execute("PRAGMA table_info(agents)")}
+        return any(
+            cursor.execute(
+                f"SELECT 1 FROM agents WHERE {column} = ? LIMIT 1", (model_id,)
+            ).fetchone()
+            for column in ("model_id", "fallback_model_id", "vision_model_id", "default_model_id")
+            if column in agent_columns
+        )
+
+    @classmethod
+    def _referenced_decision_successor(cls, cursor, seed_id, provider_id):
+        """Return an enabled, referenced decision model on the same provider.
+
+        A successor only counts when something actually selects it: an enabled
+        row nobody wired up is not a replacement for the builtin.
+        """
+        candidates = [
+            row[0]
+            for row in cursor.execute(
+                "SELECT id FROM llm_models "
+                "WHERE provider = ? AND type = 'decision' AND enabled = 1 AND id <> ?",
+                (provider_id, seed_id),
+            )
+        ]
+        for candidate in candidates:
+            if cls._model_is_referenced(cursor, candidate):
+                return candidate
+        return None
 
     def _migrate_model_capabilities(self, cursor):
         """Normalize capabilities and explicitly mark retained legacy overrides."""
@@ -1764,6 +2053,147 @@ class SchemaMixin:
             )
             updated += cursor.rowcount
         return {"models_normalized": updated, "precondition": "model capability and provenance columns present"}
+
+    def _migrate_model_provenance_backfill(self, cursor):
+        """Backfill retained-override provenance for rows written without it.
+
+        Older write paths stored a model-level ``base_url``/``api_key`` but left
+        ``legacy_override_provenance`` empty, so the UI reported such rows as
+        provider-inherited while the resolver kept routing to the override.
+        """
+        required = {"base_url", "api_key", "legacy_override_provenance"}
+        actual = {row[1] for row in cursor.execute("PRAGMA table_info(llm_models)")}
+        missing = required - actual
+        if missing:
+            raise RuntimeError(f"llm_models schema missing required columns: {', '.join(sorted(missing))}")
+        cursor.execute(
+            "UPDATE llm_models SET legacy_override_provenance = CASE "
+            "WHEN COALESCE(base_url, '') <> '' OR COALESCE(api_key, '') <> '' "
+            "THEN 'legacy_model_override' ELSE NULL END "
+            "WHERE COALESCE(legacy_override_provenance, '') <> CASE "
+            "WHEN COALESCE(base_url, '') <> '' OR COALESCE(api_key, '') <> '' "
+            "THEN 'legacy_model_override' ELSE '' END"
+        )
+        return {
+            "rows_fixed": cursor.rowcount,
+            "precondition": "model connection and provenance columns present",
+        }
+
+    def _migrate_git_staging_to_user_rules(self, cursor):
+        """Install the git staging checks as editable user HMADS rules.
+
+        ``git add -A`` / ``git add .`` are local workflow policy, not built-in
+        security rules: as user rules they can be edited or deleted, and only
+        user rules may floor a confident DMSS decision. Runs once, so a rule the
+        operator later deletes stays deleted.
+        """
+        rules = (
+            ("hmads-user-git-add-all", "Git add all files (git add -A)", r"\bgit\s+add\s+-A\b"),
+            ("hmads-user-git-add-dot", "Git add all files (git add .)", r"\bgit\s+add\s+\.(?:\s|$)"),
+        )
+        for rule_id, description, pattern in rules:
+            cursor.execute(
+                "INSERT OR IGNORE INTO safety_rules (id, name, description, pattern, pattern_type, weight, "
+                "category, tool_scope, scope, enabled, is_system) "
+                "VALUES (?, ?, ?, ?, 'regex', 8, 'git_staging', 'all', 'global', 1, 0)",
+                (rule_id, description, description, pattern))
+        return {"rules": [rule_id for rule_id, _, _ in rules]}
+
+    def _migrate_model_type_split(self, cursor):
+        """Turn ``type`` from locality (remote/local) into the model kind (llm/decision).
+
+        A row advertising decision operations becomes a decision model. If agents
+        or the global default also use it as a chat model, it stays an LLM and a
+        decision copy takes over its Decision Profile references.
+        """
+        from models.mixins.models import _MODEL_COLUMNS, _decode_capabilities, capabilities_for_type
+        cursor.execute(f"SELECT {_MODEL_COLUMNS} FROM llm_models")
+        names = [col[0] for col in cursor.description]
+        rows = [_decode_capabilities(dict(zip(names, row))) for row in cursor.fetchall()]
+        agent_columns = {row[1] for row in cursor.execute("PRAGMA table_info(agents)")}
+        chat_refs = [c for c in ("model_id", "fallback_model_id", "vision_model_id", "default_model_id") if c in agent_columns]
+        converted = split = 0
+        for model in rows:
+            operations = model["capabilities"].get("operations") or {}
+            is_decision = operations.get("decision") not in (None, "unsupported")
+            used_for_chat = bool(model.get("is_default")) or any(
+                cursor.execute(f"SELECT 1 FROM agents WHERE {c} = ? LIMIT 1", (model["id"],)).fetchone()
+                for c in chat_refs)
+            model_type = "decision" if is_decision and not used_for_chat else "llm"
+            cursor.execute(
+                "UPDATE llm_models SET type = ?, capabilities = ? WHERE id = ?",
+                (model_type, json.dumps(capabilities_for_type(model_type, model.get("vision_supported"), model["capabilities"]), sort_keys=True), model["id"]))
+            converted += 1
+            if not (is_decision and used_for_chat):
+                continue
+            chain = _has_fallback_chain(cursor)
+            referenced = cursor.execute(
+                "SELECT 1 FROM decision_profiles WHERE primary_model_id = ? OR fallback_model_id = ?"
+                + (" OR instr(COALESCE(fallback_model_ids_json, ''), ?) > 0" if chain else "") + " LIMIT 1",
+                (model["id"], model["id"]) + ((json.dumps(model["id"]),) if chain else ())).fetchone()
+            if not referenced:
+                continue
+            copy_id = f"{model['id']}-decision"
+            cursor.execute("SELECT COALESCE(MAX(shortcode), 0) FROM llm_models")
+            shortcode = cursor.fetchone()[0] + 1
+            cursor.execute(
+                """INSERT OR IGNORE INTO llm_models (id, name, type, provider, model_name, max_tokens,
+                    timeout, enabled, is_default, model_max_concurrent, api_format, shortcode, capabilities)
+                   VALUES (?, ?, 'decision', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)""",
+                (copy_id, f"{model['name']} (decision)", model["provider"], model["model_name"], model.get("max_tokens") or 32768,
+                 model.get("timeout") or 60, model.get("enabled", 1), model.get("model_max_concurrent") or 3,
+                 model.get("api_format") or "openai", shortcode,
+                 json.dumps(capabilities_for_type("decision", 0, model["capabilities"]), sort_keys=True)))
+            for column in ("primary_model_id", "fallback_model_id"):
+                cursor.execute(f"UPDATE decision_profiles SET {column} = ? WHERE {column} = ?", (copy_id, model["id"]))
+            if chain:
+                cursor.execute(
+                    "UPDATE decision_profiles SET fallback_model_ids_json = replace(fallback_model_ids_json, ?, ?) "
+                    "WHERE instr(COALESCE(fallback_model_ids_json, ''), ?) > 0",
+                    (json.dumps(model["id"]), json.dumps(copy_id), json.dumps(model["id"])))
+            split += 1
+        return {"models_typed": converted, "decision_copies": split}
+
+    def _migrate_dmss_endpoint_to_model(self, cursor):
+        """Move a raw DMSS endpoint into a SystemOne provider and select its decision model."""
+        settings = dict(cursor.execute(
+            "SELECT key, value FROM app_settings WHERE key IN "
+            "('decim_safety.provider_endpoint', 'decim_safety.model_id')").fetchall())
+        endpoint = (settings.get("decim_safety.provider_endpoint")
+                    or os.getenv("DECIM_SAFETY_SYSTEMONE_ENDPOINT", "")).strip()
+        cursor.execute("DELETE FROM app_settings WHERE key IN ('decim_safety.provider_endpoint', 'decim_safety.provider')")
+        if not endpoint or settings.get("decim_safety.model_id"):
+            return {"migrated": False}
+
+        self._seed_builtin_decision_models(cursor)
+        seed_id, provider_id = "systemone/LiquidAI-d1-3B", "systemone"
+        existing = cursor.execute("SELECT endpoint FROM providers WHERE id = ?", (provider_id,)).fetchone()
+        if existing and (existing[0] or "").rstrip("/") not in ("", endpoint.rstrip("/")):
+            # The SystemOne provider already points elsewhere: give DMSS its own.
+            provider_id = "systemone-dmss"
+        cursor.execute(
+            "INSERT OR IGNORE INTO providers (id, name, type, base_url, api_key, api_format, endpoint, adapter_key, connection_options) "
+            "VALUES (?, ?, 'remote', ?, '', 'systemone', ?, 'systemone.questions.v1', '{}')",
+            (provider_id, "SystemOne" if provider_id == "systemone" else "SystemOne (DMSS)", endpoint, endpoint))
+        cursor.execute(
+            "UPDATE providers SET base_url = ?, endpoint = ?, adapter_key = 'systemone.questions.v1', api_format = 'systemone' "
+            "WHERE id = ? AND COALESCE(endpoint, '') = ''", (endpoint, endpoint, provider_id))
+        model_id = seed_id
+        if provider_id != "systemone":
+            model_id = f"{provider_id}/LiquidAI-d1-3B"
+            cursor.execute("SELECT COALESCE(MAX(shortcode), 0) FROM llm_models")
+            shortcode = cursor.fetchone()[0] + 1
+            cursor.execute(
+                """INSERT OR IGNORE INTO llm_models (id, name, type, provider, base_url, api_key, model_name, max_tokens,
+                    timeout, thinking, thinking_budget, enabled, is_default, model_max_concurrent, api_format,
+                    vision_supported, shortcode, context_window, capabilities)
+                   SELECT ?, name, 'decision', ?, '', '', model_name, max_tokens, timeout, 0, 0, 1, 0,
+                          model_max_concurrent, api_format, 0, ?, context_window, capabilities
+                   FROM llm_models WHERE id = ?""", (model_id, provider_id, shortcode, seed_id))
+        cursor.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('decim_safety.model_id', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (model_id,))
+        return {"migrated": True, "provider_id": provider_id, "model_id": model_id}
 
     def _populate_session_index(self):
         """One-time migration: populate session_index from all per-agent chat DBs.

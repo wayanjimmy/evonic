@@ -2,6 +2,7 @@
 Authentication Blueprint — admin login with Cloudflare Turnstile captcha.
 """
 
+import os
 import secrets
 import time
 import threading
@@ -12,6 +13,7 @@ from flask import Blueprint, make_response, render_template, request, session, r
 import config
 from backend.audit_logger import audit
 from backend import totp
+from backend.cookie_policy import cookie_secure
 
 auth_bp = Blueprint('auth', __name__)
 
@@ -25,6 +27,7 @@ _WINDOW_SECONDS = 15 * 60  # 15 minutes
 
 _login_attempts: Dict[str, List[float]] = {}
 _login_attempts_lock = threading.Lock()
+_TOTP_ATTEMPT_KEY = 'totp:admin'
 
 
 def _is_rate_limited(ip: str) -> bool:
@@ -33,7 +36,10 @@ def _is_rate_limited(ip: str) -> bool:
     with _login_attempts_lock:
         # Purge expired entries for this IP
         timestamps = [t for t in _login_attempts.get(ip, []) if now - t < _WINDOW_SECONDS]
-        _login_attempts[ip] = timestamps
+        if timestamps:
+            _login_attempts[ip] = timestamps
+        else:
+            _login_attempts.pop(ip, None)
         return len(timestamps) >= _MAX_ATTEMPTS
 
 
@@ -67,7 +73,7 @@ def _complete_login(next_url: str):
         'csrf_token', csrf_token,
         httponly=False,
         samesite='Lax',
-        secure=not config.FORCE_INSECURE_COOKIES,
+        secure=cookie_secure(),
         path='/',
         max_age=604800,
     )
@@ -93,8 +99,56 @@ def _is_safe_redirect_url(target):
     # Reject protocol-relative URLs (//evil.com)
     if target.startswith('//'):
         return False
+    # Browsers treat a backslash as a slash, so /\evil.com acts like //evil.com
+    if '\\' in target:
+        return False
     # Must be a relative path starting with /
     return target.startswith('/')
+
+
+def _refresh_admin_password_hash() -> None:
+    """Pick up an ADMIN_PASSWORD_HASH changed in .env (e.g. by `evonic pass`).
+
+    The hash is read once at import time, so without this a running server
+    would need a restart before a new password worked.
+    """
+    if os.path.exists(os.path.join(os.path.expanduser('~'), '.envcrypt.yaml')):
+        return  # .env is encrypted; nothing to read
+    from backend.dotenv_loader import read_dotenv_value
+    from backend.setup import apply_admin_password_hash
+    try:
+        current = read_dotenv_value('ADMIN_PASSWORD_HASH')
+    except OSError:
+        return
+    if current is not None and current != config.ADMIN_PASSWORD_HASH:
+        apply_admin_password_hash(current)
+
+
+def _login_context(error=None, notice=None) -> dict:
+    """Return the context shared by every ``/login`` render branch.
+
+    ``password_configured`` and ``setup_required`` let the page explain an
+    instance that has no admin password yet, instead of showing a form that can
+    never succeed. Every ``render_template('login.html', ...)`` call site goes
+    through here so none of them can forget the flags.
+    """
+    from models.db import db
+    from backend.setup import initial_admin_password_path
+
+    _refresh_admin_password_hash()
+    try:
+        setup_required = not db.has_super_agent()
+    except Exception:
+        setup_required = False
+    return {
+        'turnstile_site_key': config.TURNSTILE_SITE_KEY,
+        'error': error,
+        'notice': notice,
+        'password_configured': bool(config.ADMIN_PASSWORD_HASH),
+        'setup_required': setup_required,
+        'initial_password_pending': os.path.exists(initial_admin_password_path()),
+        'initial_password_path': initial_admin_password_path(),
+    }
 
 
 @auth_bp.route('/login', methods=['GET'])
@@ -105,13 +159,16 @@ def login_page():
         if not _is_safe_redirect_url(next_url):
             next_url = '/'
         return redirect(next_url)
-    return render_template('login.html',
-                           turnstile_site_key=config.TURNSTILE_SITE_KEY,
-                           error=None)
+    # Shown after first-time setup, which redirects here once the server is back.
+    notice = None
+    if request.args.get('ready'):
+        notice = 'Setup complete. Sign in with the password you just created.'
+    return render_template('login.html', **_login_context(notice=notice))
 
 
 @auth_bp.route('/login', methods=['POST'])
 def login_submit():
+    _refresh_admin_password_hash()
     ip = request.remote_addr or '0.0.0.0'
 
     email = 'admin'  # admin-only login, no user-specific email
@@ -122,9 +179,10 @@ def login_submit():
 
     if _is_rate_limited(ip):
         _audit_fail('rate_limited')
-        return render_template('login.html',
-                               turnstile_site_key=config.TURNSTILE_SITE_KEY,
-                               error='Too many login attempts. Please wait 15 minutes.'), 429
+        return render_template(
+            'login.html',
+            **_login_context(error='Too many login attempts. Please wait 15 minutes.'),
+        ), 429
 
     password = request.form.get('password', '')
     turnstile_token = request.form.get('cf-turnstile-response', '')
@@ -146,28 +204,32 @@ def login_submit():
             ts_data = ts_res.json()
             if not ts_data.get('success'):
                 _audit_fail('captcha_failed')
-                return render_template('login.html',
-                                       turnstile_site_key=config.TURNSTILE_SITE_KEY,
-                                       error='Captcha verification failed. Please try again.')
+                return render_template(
+                    'login.html',
+                    **_login_context(error='Captcha verification failed. Please try again.'),
+                )
         except Exception:
             _audit_fail('captcha_error')
-            return render_template('login.html',
-                                   turnstile_site_key=config.TURNSTILE_SITE_KEY,
-                                   error='Captcha verification error. Please try again.')
+            return render_template(
+                'login.html',
+                **_login_context(error='Captcha verification error. Please try again.'),
+            )
 
     if not config.ADMIN_PASSWORD_HASH:
         _audit_fail('no_admin_configured')
-        return render_template('login.html',
-                               turnstile_site_key=config.TURNSTILE_SITE_KEY,
-                               error='Admin password not configured.')
+        return render_template(
+            'login.html',
+            **_login_context(error='Admin password not configured.'),
+        )
 
     from werkzeug.security import check_password_hash
     if not check_password_hash(config.ADMIN_PASSWORD_HASH, password):
         _audit_fail('invalid_password')
         _record_failed_attempt(ip)
-        return render_template('login.html',
-                               turnstile_site_key=config.TURNSTILE_SITE_KEY,
-                               error='Invalid password.')
+        return render_template(
+            'login.html',
+            **_login_context(error='Invalid password.'),
+        )
 
     _clear_attempts(ip)
 
@@ -197,13 +259,27 @@ def two_factor():
         secret = totp.begin_enrollment()
 
     if request.method == 'POST':
+        # One admin account, so one shared counter. Keyed apart from the IP limiter
+        # because a correct password clears that one, which would reset the guess count.
+        if _is_rate_limited(_TOTP_ATTEMPT_KEY):
+            audit.log_login(ip=request.remote_addr or '0.0.0.0', email='admin',
+                            result='failure', reason='totp_rate_limited')
+            session.pop('pending_2fa_at', None)
+            session.pop('pending_2fa_next', None)
+            return render_template(
+                'two_factor.html', setup=setup, provisioning_uri=None,
+                action=url_for('auth.two_factor'),
+                error='Too many invalid codes. Please wait 15 minutes.',
+            ), 429
         if secret and totp.verify_code(secret, request.form.get('code', '')):
             if setup:
                 totp.confirm_enrollment()
+            _clear_attempts(_TOTP_ATTEMPT_KEY)
             next_url = session.pop('pending_2fa_next', '/')
             session.pop('pending_2fa_at', None)
             audit.log_login(ip=request.remote_addr or '0.0.0.0', email='admin', result='success')
             return _complete_login(next_url)
+        _record_failed_attempt(_TOTP_ATTEMPT_KEY)
         return render_template(
             'two_factor.html', setup=setup,
             provisioning_uri=totp.provisioning_uri(secret) if setup and secret else None,

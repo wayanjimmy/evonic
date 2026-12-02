@@ -16,6 +16,7 @@ from models.db import db
 from models.chatlog import chatlog_manager, _DISPLAY_TYPES
 from backend import agent_factory
 from backend.agent_portability import AgentPortabilityError, export_agent, import_agent, preflight_import
+from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from backend.audit_logger import audit
 from backend.tools import tool_registry
 from backend.tools.agent_messaging import get_agent_messaging_tool_defs
@@ -125,7 +126,7 @@ ARTIFACT_TOOLS = frozenset({
     'copy_status',
 })
 
-VISION_TOOLS = frozenset({'describe_image'})
+VISION_TOOLS = frozenset({'describe_image', 'describe_video'})
 
 
 def _validate_user_id(user_id: str) -> str:
@@ -188,10 +189,9 @@ def _read_system_prompt(agent_id: str, fallback: str = '') -> str:
 
 
 def _write_system_prompt(agent_id: str, content: str):
-    path = _system_prompt_path(agent_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(content)
+    """Persist SYSTEM.md, rotating a backup of the previous version first."""
+    from backend.system_prompt_store import write_system_prompt
+    write_system_prompt(os.path.join(AGENTS_DIR, agent_id), content)
 
 
 def _migrate_system_prompts():
@@ -398,6 +398,14 @@ def api_create_agent():
     if len(data.get('system_prompt', '')) > 102400:
         return jsonify({'error': 'System prompt too long (max 100 KB).'}), 400
 
+    # Per-agent reasoning-effort override: normalise before the value can reach
+    # the factory (which validates again for imports) or the DB.
+    if 'reasoning_effort' in data:
+        try:
+            data['reasoning_effort'] = normalize_reasoning_effort(data['reasoning_effort'])
+        except InvalidReasoningEffort as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
+
     # ``workplace_id`` / ``primary_channel_id`` decide where an agent runs and
     # which channel it owns: they are instantiation-time bindings, never spec
     # fields, so they are stripped here and applied once the agent exists.
@@ -461,6 +469,13 @@ def api_update_agent(agent_id):
         data['workplace_switch_allowed'] = _json.dumps(_allowed) if _allowed else None
     if 'workplace_switch_enabled' in data:
         data['workplace_switch_enabled'] = 1 if data['workplace_switch_enabled'] else 0
+    # Per-agent reasoning-effort override: "" / null clears it back to
+    # "inherit from model"; only the four canonical values are accepted.
+    if 'reasoning_effort' in data:
+        try:
+            data['reasoning_effort'] = normalize_reasoning_effort(data['reasoning_effort'])
+        except InvalidReasoningEffort as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
     target_workplace_id = data.get('workplace_id', existing.get('workplace_id'))
     try:
         _apply_sandbox_workplace_policy(data, target_workplace_id)
@@ -710,6 +725,22 @@ def api_delete_agent_variable(agent_id, key):
 
 # ==================== Knowledge Base API ====================
 
+def _kb_expiry(path: str):
+    """The ``expires`` value in a KB doc's frontmatter, or None. Reads only the top of the file."""
+    if not path.endswith('.md'):
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            head = f.read(2000)
+    except OSError:
+        return None
+    m = re.match(r'^---\n(.*?)\n---', head, re.DOTALL)
+    if not m:
+        return None
+    found = re.search(r'^expires:\s*(.+?)\s*$', m.group(1), re.MULTILINE)
+    return found.group(1).strip('"\'') if found else None
+
+
 def _build_kb_tree(kb_dir: str, rel_path: str = '') -> list:
     """Recursively build a tree of KB files and directories."""
     items = []
@@ -741,7 +772,8 @@ def _build_kb_tree(kb_dir: str, rel_path: str = '') -> list:
                 'type': 'file',
                 'path': rel,
                 'size': stat.st_size,
-                'modified': stat.st_mtime
+                'modified': stat.st_mtime,
+                'expires': _kb_expiry(full_path),        # optional lifetime: the doc is deleted after it
             })
     return items
 
@@ -1237,7 +1269,8 @@ def api_get_avatar(agent_id):
     from flask import Response
     import config as _cfg
     svg = generate_avatar_svg(agent.get('name') or agent_id,
-                              variant=_cfg.AVATAR_STYLE, colors=_cfg.AVATAR_COLORS or None)
+                              variant=_cfg.AVATAR_STYLE, colors=_cfg.AVATAR_COLORS or None,
+                              square=request.args.get('shape') == 'square')
     # Short freshness: the default style is configurable (AVATAR_STYLE), so don't pin an old look in caches.
     return Response(svg, mimetype='image/svg+xml',
                     headers={'Cache-Control': 'private, max-age=30, must-revalidate'})
@@ -2403,8 +2436,9 @@ def api_agent_plan_file_update(agent_id):
     if _os.path.realpath(agent_plan).startswith(agent_root + _os.sep):
         candidates.append(agent_plan)
 
-    legacy_path = _os.path.normpath(_os.path.join(project_root, plan_file))
-    if legacy_path.startswith(project_root):
+    from backend.agent_state import legacy_plan_path
+    legacy_path = legacy_plan_path(plan_file)
+    if legacy_path:
         candidates.append(legacy_path)
 
     if not candidates:
@@ -2450,8 +2484,9 @@ def api_bg_job_log(agent_id):
     if not log_path.startswith('/tmp/evonic_build_') or '..' in log_path:
         return jsonify({'error': 'Invalid log file path'}), 400
 
+    # Compare against the resolved /tmp too: on macOS /tmp is a symlink to /private/tmp.
     real = os.path.realpath(log_path)
-    if not real.startswith('/tmp/evonic_build_'):
+    if not real.startswith(os.path.join(os.path.realpath('/tmp'), 'evonic_build_')):
         return jsonify({'error': 'Invalid log file path'}), 400
 
     try:
@@ -2471,8 +2506,10 @@ def api_bg_job_log(agent_id):
             return jsonify({'error': 'session_id is required for sandbox logs'}), 400
         try:
             from backend.agent_runtime.background_jobs import background_jobs
+            # Use the path as given: it names a file inside the sandbox, and the
+            # host's realpath (e.g. /private/tmp on macOS) means nothing there.
             job = next((j for j in background_jobs.list_for_session(session_id)
-                        if j.log_file == real), None)
+                        if j.log_file == log_path), None)
             if not job:
                 return jsonify({'error': 'Log file not found'}), 404
             agent = db.get_agent(agent_id)
@@ -2485,7 +2522,7 @@ def api_bg_job_log(agent_id):
             # that owns the log rather than creating/resolving a different one.
             backend_context = {**agent, 'agent_id': agent_id, **(job.backend_ctx or {})}
             backend = registry.get_backend(session_id, backend_context)
-            command = f"{direction} -n {lines_count} -- {shlex.quote(real)}"
+            command = f"{direction} -n {lines_count} -- {shlex.quote(log_path)}"
             result = backend.run_bash(command, 15, {})
             if result.get('exit_code') != 0:
                 return jsonify({'error': 'Log file not found'}), 404

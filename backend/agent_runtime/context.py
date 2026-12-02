@@ -12,7 +12,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 import tiktoken
 
@@ -364,6 +364,10 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
         "who they advise); `query` is the entity name."
     )
     parts.append(
+        "- `recall(query=\"<optional name>\", mode=\"paths\")` — the directories you "
+        "worked in most (recorded automatically); `query` filters by substring."
+    )
+    parts.append(
         "Look facts up instead of guessing or asking the user for something you may "
         "already know."
     )
@@ -374,7 +378,8 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
     parts.append(
         "- **Recall before filesystem search**: When you need to locate a project "
         "directory, binary, configuration file, or any file path, you MUST use "
-        "`recall` first to check if the location is already stored in long-term "
+        "`recall` first (`mode=\"paths\"` lists the directories you used most) to "
+        "check if the location is already stored in long-term "
         "memory. Only after confirming the information is not in memory should you "
         "resort to filesystem exploration."
     )
@@ -392,6 +397,15 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
             "mode=\"key\")`; reuse a listed key in remember() to update that fact):"
         )
         parts.append("`" + "`, `".join(_mem_keys) + "`")
+
+    # Tool availability gates for the platform sections below. Never advertise a
+    # capability the agent cannot execute: `builtin_tools_enabled = 0` removes
+    # use_skill/unload_skill, and /_self/ paths only work with file tools.
+    _builtin_tools_on = bool(agent.get('builtin_tools_enabled', True))
+    _assigned_tool_ids = set(sim_spec.tools(agent, eid) or [])
+    _has_file_tools = bool(
+        _assigned_tool_ids & {'read_file', 'write_file', 'patch', 'str_replace'}
+    )
 
     # List available lazy skills so the agent knows what it can load. SYSTEM.md
     # is optional: a lazy skill can expose tools without additional instructions.
@@ -417,7 +431,7 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
         if brief:
             skill_briefs.append(brief)
 
-    if lazy_skills:
+    if lazy_skills and _builtin_tools_on:
         parts.append("\n## Skills")
         parts.append("You have these skills that can be loaded using `use_skill` tool:")
         for skill_id in lazy_skills:
@@ -428,15 +442,15 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
                 parts.append(f"\n{brief}")
 
     # Skill cleanup rule: remind agents to unload unused lazy-loaded skills.
-    # This is a platform-level instruction injected into all agents by default,
-    # so users don't have to manually add it to SYSTEM.md.
-    parts.append("\n## Skill Cleanup Rule")
-    parts.append(
-        "After completing a task that required loading a lazy-loaded skill, "
-        "immediately review loaded skills and unload any that are no longer "
-        "needed. Do not keep unused skills in context; they waste tokens by "
-        "adding stale tool definitions."
-    )
+    # Injected only when the agent actually has use_skill/unload_skill.
+    if _builtin_tools_on:
+        parts.append("\n## Skill Cleanup Rule")
+        parts.append(
+            "After completing a task that required loading a lazy-loaded skill, "
+            "immediately review loaded skills and unload any that are no longer "
+            "needed. Do not keep unused skills in context; they waste tokens by "
+            "adding stale tool definitions."
+        )
     # Build operations rule: inject for agents that have bash or runpy tools.
     # This ensures long-running compilations don't block the agent.
     if assigned_ids and ('bash' in assigned_ids or 'runpy' in assigned_ids):
@@ -454,27 +468,29 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
         )
     
 
-    # Inform all agents about /_self/ access to their local config directory
-    parts.append("\n## Agent Home Directory")
-    parts.append(
-        "You can access your own agent directory on the evonic server "
-        "using the `/_self/` path prefix with any file tool."
-    )
-    parts.append(
-        f"- `/_self/SYSTEM.md` — your system prompt\n"
-        f"- `/_self/kb/` — your knowledge base files\n"
-        f"- `/_self/sessions/` — your session data\n"
-        f"- `/_self/plan/` — your plan files\n"
-        f"- `/_self/artifacts/` — your artifacts directory"
-    )
-    parts.append(
-        "**Important**: `/_self/` paths only work with file tools "
-        "(`read_file`, `write_file`, `patch`, `str_replace`) — "
-        "NOT with `bash` or `runpy`."
-    )
+    # Inform agents about /_self/ access to their local config directory.
+    # Only for agents that actually have file tools — the paths are unusable otherwise.
+    if _has_file_tools:
+        parts.append("\n## Agent Home Directory")
+        parts.append(
+            "You can access your own agent directory on the evonic server "
+            "using the `/_self/` path prefix with any file tool."
+        )
+        parts.append(
+            f"- `/_self/SYSTEM.md` — your system prompt\n"
+            f"- `/_self/kb/` — your knowledge base files\n"
+            f"- `/_self/sessions/` — your session data\n"
+            f"- `/_self/plan/` — your plan files\n"
+            f"- `/_self/artifacts/` — your artifacts directory"
+        )
+        parts.append(
+            "**Important**: `/_self/` paths only work with file tools "
+            "(`read_file`, `write_file`, `patch`, `str_replace`) — "
+            "NOT with `bash` or `runpy`."
+        )
 
     # Inform agents about portal virtual paths configured for them
-    _portal_lines = _build_portal_info(eid)
+    _portal_lines = _build_portal_info(eid) if _has_file_tools else []
     if _portal_lines:
         parts.append("\n## Portals — Virtual Path Mappings")
         parts.append(
@@ -695,6 +711,7 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
     # Bwrap sandbox awareness: agents executing inside a bubblewrap sandbox
     # (bwrap workplace, or global SANDBOX_BACKEND=bwrap) need to know its rules.
     _bwrap_active = False
+    _podman_active = False
     _wp_id = agent.get('workplace_id')
     if _wp_id:
         try:
@@ -706,6 +723,7 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
         try:
             from config import SANDBOX_BACKEND
             _bwrap_active = SANDBOX_BACKEND == 'bwrap'
+            _podman_active = SANDBOX_BACKEND == 'podman'
         except ImportError:
             pass
     if _bwrap_active:
@@ -720,6 +738,27 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
             "- Background processes (servers, tunnels, tmux) keep running between "
             "commands, but die when the platform restarts.\n"
             "- `ping` may be unavailable (no raw sockets) — use `curl` to test connectivity."
+        )
+
+    # Podman sandbox awareness: same container model as Docker, but the runtime
+    # is daemonless (usually rootless), which changes a few operational details.
+    if _podman_active:
+        prompt += (
+            "\n\n## Sandbox Environment (Podman)\n"
+            "You run inside a Linux container executed by **Podman** (daemonless, "
+            "usually rootless), not Docker.\n"
+            "- Your host workspace is mounted at `/workspace`; write project files "
+            "there so the file tools can see them. `/tmp` is a container-local "
+            "tmpfs and is invisible to the file tools.\n"
+            "- The container keeps running between commands (installed packages, "
+            "background servers and tmux sessions persist), and a persistent "
+            "container is restarted by Evonic after a platform restart.\n"
+            "- Rootless Podman has no real root: `sudo` is unavailable, ports "
+            "below 1024 cannot be bound, and memory/CPU flags are best-effort. "
+            "Install tools as the container user (package managers with a "
+            "user-prefix flag, or binaries in ~/bin).\n"
+            "- `docker` is NOT available in this environment; use `podman` if you "
+            "need to inspect containers, and `curl` to test connectivity."
         )
 
     # Dynamic enabled-agent roster for super agents.
@@ -873,16 +912,28 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
             )
         prompt += "\n\n## Artifacts Directory\n" + artifacts_note
 
+    # Defensive: a literal style placeholder (for example leaked from a raw
+    # template copy) must never reach the model.
+    if "{communication_style}" in prompt:
+        prompt = prompt.replace("{communication_style}", "")
+
     return prompt
 
 
-def build_tools(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Build the OpenAI function tool list for this agent."""
+def build_tools(agent: Dict[str, Any], channel_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Build the OpenAI function tool list for this agent.
+
+    ``channel_id`` is the external channel the session runs on (None for the
+    web chat). Tools declared ``"web_only": true`` in their definition are left
+    out of the list on external channels, so the model never sees them. Tools
+    declaring ``"channels": ["web", "telegram", ...]`` are listed only on those
+    channel types ("web" is the web chat).
+    """
     tools = []
 
     # Explorer sub-agents (the Explore tool's explorers AND the KB organizer) are
     # isolated workers: they get ONLY their configured tools — the direxplorer
-    # read-only set (Grep/Read/Glob) plus any EXTRAS the user added in the explorer
+    # read-only set (Grep/read_file/Glob) plus any EXTRAS the user added in the explorer
     # skill settings. They must NOT receive built-ins (remember/recall/...),
     # universal, messaging, or parent tools. Resolve FIRST and return; their tools
     # may come from a LAZY skill, hence resolving directly via _explorer.tool_defs.
@@ -910,7 +961,6 @@ def build_tools(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
         'workplace_id': agent.get('workplace_id'),
         'workplace_switch_enabled': bool(agent.get('workplace_switch_enabled')),
         'send_file_allowed_path_regex': agent.get('send_file_allowed_path_regex', ''),
-        'enable_atg': bool(agent.get('enable_atg')) and bool(agent.get('enable_agent_state')),
         'enable_cmp': bool(agent.get('enable_cmp')) and bool(agent.get('enable_agent_state')),
         'always_execute': bool(agent.get('always_execute')),
     }
@@ -970,21 +1020,45 @@ def build_tools(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
     # build_tools includes the tool definition (not just the hint).
     if agent.get('vision_enabled', 1):
         assigned_ids.add('describe_image')
+        assigned_ids.add('describe_video')
 
     # Auto-assign transcribe_audio for audio-enabled agents.
     if agent.get('audio_enabled'):
         assigned_ids.add('transcribe_audio')
 
-    # Auto-assign monitor wherever bash is available — it is the opt-in way to
-    # be notified about background processes, which only bash can start.
-    if 'bash' in assigned_ids:
-        assigned_ids.add('monitor')
+    # ask_user follows the agent's setting, even if assigned by hand — unless a
+    # plugin suppresses it for this agent right now. The kanban plugin hides it
+    # while autopilot works a task, because nobody is watching to answer and the
+    # tool would block the run indefinitely.
+    ask_user_available = bool(agent.get('ask_user_enabled', 1))
+    if ask_user_available:
+        from backend.plugin_manager import suppressed_tool_reason
+        ask_user_available = suppressed_tool_reason(eid, 'ask_user') is None
+    if ask_user_available:
+        assigned_ids.add('ask_user')
+    else:
+        assigned_ids.discard('ask_user')
+
+    # Implicit companions (monitor wherever bash is available) live in one
+    # place so runtime.py and prefetch.py cannot drift from this builder and
+    # leave the authorization guard blocking a tool the model is shown.
+    from backend.agent_runtime.tool_assignment import apply_implicit_tools
+    apply_implicit_tools(assigned_ids)
 
     if assigned_ids:
         seen_fn_names = {t['function']['name'] for t in tools if t.get('function', {}).get('name')}
+        channel_type = None  # resolved lazily: only tools declaring "channels" need it
         for tool_def in tool_registry.get_all_tool_defs():
             tool_id = tool_def.get('id', '')
             fn_name = tool_def.get('function', {}).get('name', '')
+            if channel_id and tool_def.get('web_only'):
+                continue
+            if tool_def.get('channels'):
+                if channel_type is None:
+                    channel = db.get_channel(channel_id) if channel_id else None
+                    channel_type = (channel or {}).get('type', '') if channel_id else 'web'
+                if channel_type not in tool_def['channels']:
+                    continue
             # Match by namespaced id OR bare function name (backward compat)
             if tool_id in assigned_ids or fn_name in assigned_ids:
                 # One function name per agent — skip duplicates
@@ -1156,16 +1230,45 @@ def command_hint_from_content(content: str) -> str:
     return "unknown"
 
 
+# Guidance added to an image attachment note when the model can only read the
+# image through the ``describe_image`` tool. Kept in one place so the note and
+# the actual delivery mode (see backend/agent_runtime/native_images.py) can
+# never disagree about whether a tool call is expected.
+IMAGE_DESCRIBE_HINT = "\nUse the `describe_image` tool to view and analyze this image."
+VIDEO_DESCRIBE_HINT = "\nUse the `describe_video` tool to view and analyze this video."
+
+
+def image_tool_hint(has_describe_image: bool = True,
+                    native_image: bool = False) -> str:
+    """Return the ``describe_image`` guidance line, or ``''`` when it must be absent.
+
+    Omitted when the image is delivered natively in the request (the model sees
+    it directly) and when the ``describe_image`` tool is unavailable. Shared by
+    ``build_attachment_note()`` and the runtime attachment-context path so both
+    emit the same guidance for the same inputs.
+    """
+    if not has_describe_image or native_image:
+        return ''
+    return IMAGE_DESCRIBE_HINT
+
+
 def build_attachment_note(attachment_info: dict,
                           has_describe_image: bool = True,
-                          audio_enabled: bool = False) -> str:
+                          audio_enabled: bool = False,
+                          native_image: bool = False) -> str:
     """Render authoritative attachment metadata for model-visible context.
 
     The database attachment ID is intentionally explicit so the model can call
     ``read_attachment(attachment_id=N)`` without inferring an ID from a session
     name or storage path.
+
+    ``native_image`` marks an attachment that will be sent to the model as an
+    ``image_url`` part, so the note must not ask for a ``describe_image`` call.
     """
-    file_path = attachment_info.get('file_path', '')
+    # Prefer the path the execution environment can actually open (container
+    # /workspace path, remote workplace path).  The host file_path is only a
+    # fallback for non-sandboxed agents.
+    file_path = attachment_info.get('workplace_path') or attachment_info.get('file_path', '')
     if file_path and not os.path.isabs(file_path):
         file_path = os.path.abspath(os.path.join(_BASE_DIR, file_path))
 
@@ -1185,8 +1288,10 @@ def build_attachment_note(attachment_info: dict,
         note += f"\nAttachment ID: {attachment_id}"
     note += f"\nFile path: {file_path}"
 
-    if mime_type.startswith('image/') and has_describe_image:
-        note += "\nUse the `describe_image` tool to view and analyze this image."
+    if mime_type.startswith('image/'):
+        note += image_tool_hint(has_describe_image, native_image)
+    if mime_type.startswith('video/') and has_describe_image:
+        note += VIDEO_DESCRIBE_HINT
     if mime_type.startswith('audio/') and audio_enabled:
         note += "\nUse the `transcribe_audio` tool to listen to this audio."
     return note
@@ -1194,7 +1299,8 @@ def build_attachment_note(attachment_info: dict,
 
 def build_attachment_notes(attachment_infos: list,
                            has_describe_image: bool = True,
-                           audio_enabled: bool = False) -> str:
+                           audio_enabled: bool = False,
+                           native_image: bool = False) -> str:
     """Render notes for multiple attachments, numbered when more than one."""
     notes = []
     count = len(attachment_infos)
@@ -1203,6 +1309,7 @@ def build_attachment_notes(attachment_infos: list,
             info,
             has_describe_image=has_describe_image,
             audio_enabled=audio_enabled,
+            native_image=native_image,
         )
         if count > 1:
             note = note.replace('[Attachment:', f'[Attachment #{index}:', 1)
@@ -1288,19 +1395,22 @@ def sync_session_attachment_manifest(messages: list, session_id: str,
 def append_attachment_note(msg: dict,
                            attachment_info: dict,
                            has_describe_image: bool = True,
-                           audio_enabled: bool = False) -> dict:
+                           audio_enabled: bool = False,
+                           native_image: bool = False) -> dict:
     """Append structured attachment metadata to a model message in-place."""
     note = build_attachment_note(
         attachment_info,
         has_describe_image=has_describe_image,
         audio_enabled=audio_enabled,
+        native_image=native_image,
     )
     content = msg.get('content', '') or ''
     msg['content'] = content.rstrip() + note
     return msg
 
 
-def build_message_entry(msg: dict, agent: dict, has_describe_image: bool = True) -> dict:
+def build_message_entry(msg: dict, agent: dict, has_describe_image: bool = True,
+                        native_image: bool = False) -> dict:
     """Convert a DB message row into an LLM message dict."""
     entry = {"role": msg['role']}
     _msg_meta = msg.get('metadata') if isinstance(msg.get('metadata'), dict) else {}
@@ -1324,12 +1434,14 @@ def build_message_entry(msg: dict, agent: dict, has_describe_image: bool = True)
             attachment_infos,
             has_describe_image=has_describe_image,
             audio_enabled=bool(agent.get('audio_enabled')),
+            native_image=native_image,
         )
     elif attachment_info and isinstance(attachment_info, dict):
         attachment_note = build_attachment_note(
             attachment_info,
             has_describe_image=has_describe_image,
             audio_enabled=bool(agent.get('audio_enabled')),
+            native_image=native_image,
         )
 
     if has_video:

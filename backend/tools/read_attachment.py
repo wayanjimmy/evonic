@@ -8,6 +8,7 @@ a metadata block for opaque binary files.
 """
 
 import json
+import mimetypes
 import os
 from typing import Any, Dict, Optional
 
@@ -34,15 +35,25 @@ _TEXTISH_MIMES = {
     'application/javascript',
     'application/x-sh',
     'application/sql',
+    # Unified diff / patch payloads: browsers commonly send one of these, or no
+    # content type at all, when a ``.patch`` file is uploaded.
+    'text/x-patch',
+    'text/x-diff',
+    'application/x-patch',
+    'application/x-diff',
 }
 
 _TEXTISH_EXTS = {
     '.txt', '.md', '.markdown', '.log',
-    '.json', '.yaml', '.yml', '.xml', '.csv', '.tsv',
+    '.json', '.jsonl', '.ndjson', '.yaml', '.yml', '.xml', '.csv', '.tsv',
     '.py', '.js', '.ts', '.tsx', '.jsx', '.java', '.go', '.rs',
     '.c', '.cc', '.cpp', '.h', '.hpp', '.rb', '.php', '.kt', '.swift',
     '.html', '.htm', '.css', '.scss', '.sql', '.sh', '.toml', '.ini',
     '.cfg', '.conf', '.env',
+    # Patch formats (git am / git apply / `patch -p1` input). They are plain
+    # text, so they must be readable inline AND accepted by the upload
+    # allowlist, which is derived from this set (see routes/sessions.py).
+    '.patch', '.diff',
 }
 
 
@@ -58,10 +69,6 @@ def _is_textish(mime_type: Optional[str], path: str) -> bool:
     return ext in _TEXTISH_EXTS
 
 
-def _is_pdf(mime_type: Optional[str], path: str) -> bool:
-    if mime_type and mime_type.lower() == 'application/pdf':
-        return True
-    return path.lower().endswith('.pdf')
 
 
 def _is_anydoc(mime_type: Optional[str], path: str) -> bool:
@@ -111,10 +118,16 @@ def _format_metadata(row: Optional[Dict[str, Any]], fallback_path: str,
         }
     if workplace_path and workplace_path != meta.get('path'):
         meta['workplace_path'] = workplace_path
-    return (
-        "[Attachment metadata — binary file, not directly readable as text]\n\n"
-        + json.dumps(meta, indent=2)
-    )
+    mime = meta.get('mime_type') or mimetypes.guess_type(str(meta.get('path') or ''))[0] or ''
+    if mime.startswith('image/') or meta.get('file_type') in ('photo', 'image'):
+        # A picture sent with a message is already shown to a vision model in that
+        # message; this block is only its file info. Saying "not readable" made
+        # models claim they could not see pictures they had been given.
+        header = ("[Attachment metadata — image file. If this picture came with a message "
+                  "you can already see it there; this block only lists its file details]")
+    else:
+        header = "[Attachment metadata — binary file, not directly readable as text]"
+    return header + "\n\n" + json.dumps(meta, indent=2)
 
 
 def _read_anydoc_text(path: str, offset: int) -> str:

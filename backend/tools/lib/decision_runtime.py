@@ -38,6 +38,18 @@ MAX_TIMEOUT_MS = 120_000
 _SECRET_PATTERN = re.compile(r"(?i)(?:api[_-]?key|authorization|password|secret|token)\s*[:=]\s*(?:bearer\s+)?[^\s,]+")
 
 
+
+def _fallback_ids(profile: Mapping[str, Any]) -> list:
+    """The profile's fallback chain in order; older rows carry only ``fallback_model_id``."""
+    ids = profile.get("fallback_model_ids")
+    if not isinstance(ids, (list, tuple)):
+        ids = [profile.get("fallback_model_id")]
+    out = []
+    for model_id in ids:
+        if isinstance(model_id, str) and model_id and model_id != profile.get("primary_model_id") and model_id not in out:
+            out.append(model_id)
+    return out
+
 class DecisionRuntimeErrorCode(str, Enum):
     PROFILE_NOT_FOUND = "profile_not_found"
     PROFILE_DISABLED = "profile_disabled"
@@ -113,6 +125,10 @@ def _has_secret(value: Any) -> bool:
     return False
 
 
+class _RouteUnavailable(Exception):
+    """The registry has no resolvable provider route for a model."""
+
+
 def _safe_error(code: DecisionErrorCode, message: str, retryable: bool = False) -> DecisionError:
     return DecisionError(code, message, retryable)
 
@@ -152,6 +168,11 @@ class DecisionRuntime:
         try:
             source = request.activity_source if request.activity_source in {"production", "playground", "profile_test"} else "production"
             fields = {field.key: field.value for field in result.fields}
+            # The input is kept so the event can be reproduced in the Playground. A request that was refused
+            # for carrying a secret-like value is never recorded, and the store applies its own checks too.
+            context = request.input_context if isinstance(request.input_context, Mapping) else None
+            if context is not None and _has_secret(context):
+                context = None
             confidences = [field.confidence for field in result.fields if field.confidence is not None]
             self.db.record_decision_activity({
                 "source": source, "profile_key": result.profile.key,
@@ -159,12 +180,16 @@ class DecisionRuntime:
                 "model_id": result.provider.model_id if result.provider else None,
                 "adapter_key": result.provider.provider_key if result.provider else None,
                 "outcome_summary": fields,
+                "field_analysis": {field.key: {"confidence": field.confidence,
+                                               "candidates": [{"value": c.value, "probability": c.probability} for c in field.candidates or []]}
+                                   for field in result.fields},
                 "confidence": min(confidences) if confidences else None,
                 "latency_ms": result.timing.total_ms, "attempts": result.attempts,
                 "fallback_used": bool(result.fallback and result.fallback.used),
                 "fallback_reason": result.fallback.reason if result.fallback else None,
                 "error_code": result.error.code.value if result.error else None,
                 "correlation_id": request.correlation_id,
+                "input_context": context,
             })
         except Exception:
             self.logger.warning("decision_runtime.activity_write_failed profile=%s", request.profile_key)
@@ -210,8 +235,18 @@ class DecisionRuntime:
                 result = self._failure(invocation, DecisionErrorCode.CANCELLED, "Decision was cancelled.", started)
                 self._activity(request, result)
                 return result
-            model_ids = [profile["primary_model_id"]] + ([profile["fallback_model_id"]] if profile.get("fallback_model_id") else [])
-            max_attempts = min(MAX_ATTEMPTS, int(profile["retry_limit"]) + 1)
+            model_ids = [profile["primary_model_id"]] + _fallback_ids(profile)
+            # retry_limit counts every try after the first; a longer fallback
+            # chain may raise the cap so each of its models gets one try.
+            max_attempts = min(max(MAX_ATTEMPTS, len(model_ids)), int(profile["retry_limit"]) + 1)
+            if not profile["primary_model_id"]:
+                # A profile without a model of its own runs on the global
+                # default chain, one try per model.
+                defaults = getattr(self.db, "get_default_decision_model_ids", None)
+                model_ids = list(defaults()) if callable(defaults) else []
+                if not model_ids:
+                    raise DecisionRuntimeError(DecisionRuntimeErrorCode.PROFILE_INVALID, "Decision profile has no model and no default decision models are set.")
+                max_attempts = len(model_ids)
             last: DecisionResult | None = None
             for attempt in range(max_attempts):
                 model_id = model_ids[min(attempt, len(model_ids) - 1)]
@@ -225,6 +260,13 @@ class DecisionRuntime:
                     if timeout <= 0:
                         raise TimeoutError("Decision deadline elapsed before provider invocation.")
                     route = self._resolve_route(model_id)
+                    if route is None and callable(getattr(self.db, "resolve_model_route", None)):
+                        # A registry model without a provider endpoint is a
+                        # configuration gap, not a reason to guess another adapter.
+                        raise _RouteUnavailable(
+                            f"Decision model '{model_id}' has no usable provider: "
+                            f"provider '{(model or {}).get('provider') or '?'}' is missing or has no endpoint. "
+                            "Set the endpoint under System \u203a Models.")
                     if route is None:
                         # Temporary compatibility branch for non-registry test/dry-run
                         # stores. Production registry databases always resolve a route.
@@ -283,6 +325,8 @@ class DecisionRuntime:
                         # terminal; never egress the request to a fallback route.
                         if result.error is not None and not result.error.retryable:
                             break
+                except _RouteUnavailable as exc:
+                    last = self._failure(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE, str(exc), started, attempt + 1, fallback)
                 except (DecisionCompatibilityError, ContractValidationError, ValueError, TimeoutError) as exc:
                     code = DecisionErrorCode.DEADLINE_EXCEEDED if isinstance(exc, TimeoutError) else DecisionErrorCode.NO_COMPATIBLE_MODEL if isinstance(exc, DecisionCompatibilityError) else DecisionErrorCode.PROVIDER_RESPONSE_INVALID
                     last = self._failure(invocation, code, "Decision provider returned an invalid response." if code is DecisionErrorCode.PROVIDER_RESPONSE_INVALID else "No compatible decision model is available." if code is DecisionErrorCode.NO_COMPATIBLE_MODEL else "Decision provider timed out.", started, attempt + 1, fallback)

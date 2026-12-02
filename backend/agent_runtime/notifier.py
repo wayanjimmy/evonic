@@ -9,6 +9,7 @@ notifications directed at an agent. Handles:
 - LLM triggering (trigger_llm=True) or DB-only storage (trigger_llm=False)
 """
 
+import json
 import time as _time
 from datetime import datetime, timezone
 
@@ -28,7 +29,14 @@ def notify_agent(agent_id: str, tag: str, message: str,
                  dedup_max_age_seconds: float = None,
                  trigger_llm: bool = True,
                  deliver_external: bool = False,
-                 metadata: dict = None) -> dict:
+                 metadata: dict = None,
+                 save_memory: bool = True,
+                 ephemeral: bool = False,
+                 ephemeral_ttl: int = 7200,
+                 override_model_id: str = None,
+                 override_fallback_model_ids: list = None,
+                 lend_tools: list = None,
+                 lend_tools_from: str = None) -> dict:
     """Send a system notification to an agent.
 
     Args:
@@ -60,6 +68,27 @@ def notify_agent(agent_id: str, tag: str, message: str,
         deliver_external: When trigger_llm is False and the resolved session has an
                           active channel, also send the notification through it.
         metadata: Optional extra metadata dict merged into the saved message record.
+        save_memory: When False, the exchange is never turned into the agent's memory: the message is marked
+                     ``no_memory`` (the summarizer leaves it out) and, when this call picks or creates the session
+                     itself, the whole session is flagged too. A session passed in with ``session_id`` already
+                     belongs to someone else's conversation, so only the message is excluded there.
+        ephemeral: When True, the session is disposable: it is removed once ``ephemeral_ttl`` seconds have
+                   passed (see ``backend.ephemeral_sessions``). Meant for sessions this call creates.
+        ephemeral_ttl: Lifetime in seconds of an ephemeral session. Default 2 hours.
+        override_model_id: Model (llm_models id) the agent uses in this session instead of its own, stored as the
+                     session's ``model_override_id``. It applies only to a disposable session this call opens
+                     (``ephemeral=True`` and no ``session_id``): anywhere else it is ignored with a warning, so a
+                     person's own conversation can never be switched to another model. An unknown or disabled
+                     model is ignored too, and the agent keeps its own.
+        override_fallback_model_ids: Models (llm_models ids) tried in order when ``override_model_id`` fails in
+                     this session, stored as the session's ``model_override_fallback_ids``. Only stored together
+                     with an override that was applied; the agent's own fallbacks are tried only when none is left.
+        lend_tools: Plugin tool ids (``plugin:<owner>:<fn>``) the sending plugin lends to the agent for this
+                     message. They are advertised and authorized while that message is answered and, when the
+                     resolved session is an agent-to-agent one, remembered for the session as well, so the rest of
+                     that conversation keeps them (see ``backend.agent_runtime.session_tools``). They never become
+                     part of the agent's tool assignment.
+        lend_tools_from: The plugin those tools belong to; a lent id must be that plugin's own.
 
     Returns:
         dict with keys:
@@ -106,7 +135,7 @@ def notify_agent(agent_id: str, tag: str, message: str,
             channel_id = session_info.get('channel_id')
             target_session_id = session_id
 
-            if channel_id and not _is_channel_route_available(channel_id, agent_id):
+            if channel_id and not _is_channel_route_available(channel_id, agent_id, allow_shared=True):
                 # An explicit, ownership-validated session is a caller's context
                 # contract.  Keep it intact even when its external channel is down;
                 # moving it to an unrelated web session contaminates that conversation.
@@ -185,6 +214,38 @@ def notify_agent(agent_id: str, tag: str, message: str,
             "route": route_kind,
             "fallback_reason": fallback_reason,
         }
+
+    if ephemeral or not save_memory:
+        try:
+            from backend import ephemeral_sessions
+            ephemeral_sessions.mark(target_session_id, agent_id, save_memory=save_memory or bool(session_id),
+                                    ttl=ephemeral_ttl if ephemeral else None)
+        except Exception:
+            _logger.exception("notify_agent: could not flag session '%s'.", target_session_id)
+        if not save_memory:
+            metadata = {**(metadata or {}), 'no_memory': True}
+
+    if override_model_id:
+        _apply_session_model_override(target_session_id, _db_agent_id, override_model_id,
+                                      allowed=bool(ephemeral and not session_id),
+                                      fallback_model_ids=override_fallback_model_ids)
+
+    # Tools a plugin lends with this message: carried in the metadata (the turn answering it sees them) and,
+    # for an agent-to-agent session, remembered so the rest of that conversation keeps them too.
+    if lend_tools and lend_tools_from:
+        lent = [str(t).strip() for t in lend_tools if str(t).strip()]
+        metadata = {**(metadata or {}), 'lend_tools': lent,
+                    'lend_tools_from': str(lend_tools_from).strip()}
+        try:
+            from backend.agent_runtime import session_tools
+            info = db.get_session_with_details(target_session_id) or {}
+            if session_tools.is_inter_agent_session(info.get('external_user_id')):
+                session_tools.grant(target_session_id, info.get('agent_id') or _db_agent_id,
+                                    lend_tools_from, lent,
+                                    granted_by=(metadata or {}).get('from_agent_id'))
+        except Exception:
+            _logger.warning('notify_agent: could not grant lent tools for session %s',
+                            target_session_id, exc_info=True)
 
     delivery = 'runtime' if trigger_llm else 'web'
     try:
@@ -279,6 +340,51 @@ def notify_agent(agent_id: str, tag: str, message: str,
     }
 
 
+def _clean_fallback_ids(ids, model_id: str) -> list:
+    """Fallback ids as stored: strings, no blanks or repeats, never the override itself, capped."""
+    from backend.default_model_chain import MAX_DEFAULT_FALLBACKS
+    out = []
+    for fid in ids or []:
+        fid = str(fid or '').strip()
+        if fid and fid != model_id and fid not in out:
+            out.append(fid)
+    return out[:MAX_DEFAULT_FALLBACKS]
+
+
+def _apply_session_model_override(session_id: str, agent_id: str, model_id: str, allowed: bool = False,
+                                  fallback_model_ids: list = None) -> bool:
+    """Store ``model_id`` as the session's model override (read by the LLM loop), with the models tried in order
+    when it fails (``model_override_fallback_ids``). True when it was stored."""
+    if not allowed:
+        _logger.warning("notify_agent: override_model_id ignored for session '%s': only a new ephemeral session "
+                        "takes one.", session_id)
+        return False
+    try:
+        model = db.get_model_by_id(model_id)
+        if not model or not model.get('enabled', True):
+            _logger.warning("notify_agent: override_model_id '%s' is unknown or disabled; the agent keeps its own "
+                            "model.", model_id)
+            return False
+        raw = db.get_session_state(session_id, agent_id=agent_id)
+        try:
+            state = json.loads(raw) if raw else {}
+        except (ValueError, TypeError):
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        state['model_override_id'] = model_id
+        fallbacks = _clean_fallback_ids(fallback_model_ids, model_id)
+        if fallbacks:
+            state['model_override_fallback_ids'] = fallbacks
+        else:
+            state.pop('model_override_fallback_ids', None)
+        db.upsert_session_state(session_id, json.dumps(state), agent_id=agent_id)
+        return True
+    except Exception:
+        _logger.exception("notify_agent: could not set the model override of session '%s'.", session_id)
+        return False
+
+
 def _resolve_web_fallback(agent_id: str, exclude_session_id: str = None):
     """Return an existing channel-less human web session owned by agent_id."""
     fallback = db.get_web_fallback_session(
@@ -296,12 +402,18 @@ def _resolve_web_fallback(agent_id: str, exclude_session_id: str = None):
     return None
 
 
-def _is_channel_route_available(channel_id: str, agent_id: str = None) -> bool:
-    """Return whether an owned persisted channel is enabled and running."""
+def _is_channel_route_available(channel_id: str, agent_id: str = None, allow_shared: bool = False) -> bool:
+    """Return whether an owned persisted channel is enabled and running.
+
+    ``allow_shared`` also accepts a shared channel (one with no owner agent). A caller that
+    passes an explicit, ownership-validated session on such a channel has already been told
+    which conversation it wants, so it is checked for liveness only, not for ownership.
+    """
     channel = db.get_channel(channel_id)
     if not channel or not channel.get('enabled'):
         return False
-    if agent_id and channel.get('agent_id') != agent_id:
+    owner = channel.get('agent_id')
+    if agent_id and owner != agent_id and not (allow_shared and owner is None):
         return False
 
     from backend.channels.registry import channel_manager

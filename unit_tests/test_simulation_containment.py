@@ -4,8 +4,7 @@ A simulation runs a template's REAL tools (fidelity) but must stay contained:
 
 * the backend registry must force an isolating backend (docker/bwrap) even when
   the template ships ``sandbox_enabled: false`` (the DB stores absent as ``0``),
-  sets ``run_as_user``, assigns a workplace, or when ``sshc`` installed an
-  explicit SSH backend override;
+  sets ``run_as_user``, or assigns a workplace;
 * every write must land under
   ``/tmp/evonic_agent_template_simulation/<sim_id>/`` and never under the live
   ``<BASE_DIR>/agents/<id>/`` or ``<BASE_DIR>/shared/agents/<id>/`` trees.
@@ -24,6 +23,20 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import backend.tools.lib.backends.docker_backend as docker_backend
+
+
+def _bind_docker(monkeypatch, fake_docker):
+    """Undo any container-runtime hook binding before testing Docker's path.
+
+    Importing ``podman_backend`` (directly or through the backend registry)
+    rebinds ``docker_backend``'s module globals to the Podman implementation, so
+    a Docker-path test must restore Docker's snapshot first - that is what
+    ``podman_backend.bind(False)`` does. ``monkeypatch`` re-binds it afterwards.
+    """
+    import backend.tools.lib.backends.podman_backend as podman_backend
+    podman_backend.bind(False)
+    monkeypatch.setattr(docker_backend, '_docker', fake_docker)
+    monkeypatch.setattr(podman_backend, 'ensure_hooks_bound', lambda: None)
 from backend.tools.lib.exec_backend import registry
 from backend.tools.lib import simulation_scope as sim
 from backend.tools import _workspace as workspace
@@ -33,7 +46,29 @@ from config import BASE_DIR
 
 _LIVE_SHARED = os.path.join(BASE_DIR, "shared", "agents")
 _LIVE_AGENTS = os.path.join(BASE_DIR, "agents")
-_SANDBOX_BACKENDS = {"DockerBackend", "BwrapBackend"}
+_SANDBOX_BACKENDS = {"DockerBackend", "BwrapBackend", "PodmanBackend"}
+
+
+def _release_container_runtimes():
+    """Return the process-global container pool to a claim-free state.
+
+    A backend claims the pool for its runtime when it is constructed, and the
+    claim is only released when the pool is empty. These tests construct
+    isolating backends (whatever SANDBOX_BACKEND happens to be) while other
+    modules may have left containers behind, so drop them and forget the claim.
+    """
+    import backend.tools.lib.backends.podman_backend as podman_backend
+    with docker_backend._pool_lock:
+        docker_backend._containers.clear()
+        docker_backend._ACTIVE_RUNTIME = ''
+    podman_backend._containers.clear()
+
+
+@pytest.fixture(autouse=True)
+def clean_runtime_claim():
+    _release_container_runtimes()
+    yield
+    _release_container_runtimes()
 
 
 def _sim_agent(sim_id, **extra):
@@ -91,7 +126,7 @@ def test_get_backend_ignores_workplace_for_simulation(sim_id, monkeypatch):
 
 
 def test_get_backend_drops_explicit_ssh_override(sim_id):
-    """An SSHBackend installed by sshc must be dropped for a simulation."""
+    """An explicit backend override must be dropped for a simulation."""
 
     class _FakeSSH:
         instances = []
@@ -108,13 +143,13 @@ def test_get_backend_drops_explicit_ssh_override(sim_id):
             return {"backend": "ssh"}
 
     fake = _FakeSSH()
-    registry.set_backend(sim_id, fake)
+    registry._backends[sim_id] = fake
     try:
         backend = registry.get_backend(sim_id, _sim_agent(sim_id))
         assert type(backend).__name__ in _SANDBOX_BACKENDS
-        assert _FakeSSH.destroyed is True, "SSH override should be destroyed"
+        assert _FakeSSH.destroyed is True, "override should be destroyed"
     finally:
-        registry.clear_backend(sim_id)
+        registry._backends.pop(sim_id, None)
 
 
 def test_non_simulation_defaults_unchanged(monkeypatch):
@@ -148,7 +183,7 @@ def test_docker_container_binds_sim_artifacts_root(monkeypatch, tmp_path):
         calls.append(list(args))
         return _Result()
 
-    monkeypatch.setattr(docker_backend, "_docker", _fake_docker)
+    _bind_docker(monkeypatch, _fake_docker)
     monkeypatch.setattr(docker_backend, "_MOUNT_LAYOUT_VERSION", 99)
     monkeypatch.setattr(docker_backend, "_ensure_reaper_running", lambda: None)
     monkeypatch.setattr(docker_backend, "_ensure_monitor_running", lambda: None)
@@ -163,7 +198,7 @@ def test_docker_container_binds_sim_artifacts_root(monkeypatch, tmp_path):
             persistent=False, artifacts_root=artifacts_root,
         )
         assert err is None and cid == b"cid"
-        run_cmd = calls[0]
+        run_cmd = next(c for c in calls if c and c[0] == 'run')
         return [run_cmd[i + 1] for i, a in enumerate(run_cmd) if a == "-v"]
 
     # (a) workspace == simulation root: the workspace mount already exposes
@@ -206,8 +241,9 @@ def test_resolve_self_path_redirects_to_sim_root(sim_id):
 def test_resolve_self_artifacts_redirects_to_sim_root(sim_id):
     agent = _sim_agent(sim_id)
     p = workspace.resolve_self_path(sim_id, "/_self/artifacts/chart.png", agent)
-    assert p == os.path.join(
-        _sim_root(sim_id), "shared", "agents", sim_id, "artifacts", "chart.png")
+    # realpath on both sides: on macOS /tmp is a symlink to /private/tmp.
+    assert os.path.realpath(p) == os.path.realpath(os.path.join(
+        _sim_root(sim_id), "shared", "agents", sim_id, "artifacts", "chart.png"))
 
 
 def test_live_self_resolution_unchanged_without_simulation():

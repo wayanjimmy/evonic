@@ -4,7 +4,7 @@ bash — Bash script execution via the active execution backend.
 The backend is resolved per-session from the backend registry:
   - Default: DockerBackend (sandboxed Docker container, shared with runpy)
   - If sandbox_enabled=0: LocalBackend (direct host subprocess)
-  - If sshc is connected: SSHBackend (remote server)
+  - If a remote workplace is active: RemoteWorkplaceBackend/SSHBackend (remote server)
 
 New backends (E2B, etc.) plug in without changing this file.
 """
@@ -14,6 +14,7 @@ from typing import Optional
 
 from backend.tools.lib.agent_env import build_agent_env
 from backend.tools.lib.exec_backend import registry, validate_env_keys
+from backend.tools.lib.shell_path import ensure_path_env
 
 try:
     from backend.tools.lib.safety_pipeline import (
@@ -95,6 +96,10 @@ def _update_decim_disposition(event_id, result=None, disposition=None):
 def execute(agent: dict, args: dict) -> dict:
     action = args.get('action', 'run')
     session_id = (agent or {}).get('session_id') or 'default'
+    # The monitor tool is auto-assigned wherever bash is (see
+    # backend/agent_runtime/tool_assignment.py). Read the live assignment so a
+    # hint never points at a tool the authorization guard will reject.
+    monitor_available = 'monitor' in set((agent or {}).get('assigned_tool_ids') or [])
 
     if action == 'destroy':
         sandbox_enabled = (agent or {}).get('sandbox_enabled', 1)
@@ -125,6 +130,18 @@ def execute(agent: dict, args: dict) -> dict:
         lr = check_long_running(script)
 
     if lr:
+        if monitor_available:
+            wait_hint = (
+                "If the outcome matters, call the `monitor` tool on the job_id "
+                "returned by that bash call and you will be told once, when "
+                "your condition is met. Either way do NOT poll in a loop. "
+            )
+        else:
+            wait_hint = (
+                "The `monitor` tool is not available to you: check progress with "
+                "a short wait (sleep 9 or less) plus a capture call. Never a long "
+                "blocking sleep, and never a polling loop without a result. "
+            )
         return {
             'error': (
                 f"BLOCKED: Long-running command detected ({lr['matched_command']}). "
@@ -132,10 +149,8 @@ def execute(agent: dict, args: dict) -> dict:
                 f"REQUIRED: Copy and execute this exact script as your next bash call:\n"
                 f"```\n{lr['run_script']}\n```\n\n"
                 f"It runs unwatched — nothing will notify you when it finishes. "
-                f"If the outcome matters, call the `monitor` tool on the job_id "
-                f"returned by that bash call and you will be told once, when "
-                f"your condition is met. Either way do NOT poll in a loop. "
-                f"To peek at output: {lr['monitor_script']}"
+                + wait_hint
+                + f"To peek at output: {lr['monitor_script']}"
             ),
         }
 
@@ -146,22 +161,34 @@ def execute(agent: dict, args: dict) -> dict:
     # full-root scan is a performance hazard regardless of trust. It therefore has its
     # own switch (RFS_GUARD_DISABLED=1 env var force-disables it; otherwise the
     # root_fs_scan_guard_enabled DB setting toggled in System > Settings applies),
-    # NOT the per-agent safety checker toggle. We still honour `_skip_safety` (set on
-    # the post-approval re-execution) so an approved scan runs without re-prompting.
+    # NOT the per-agent safety checker toggle. The scan is auto-rejected (no approval
+    # prompt) so the agent falls back to a scoped search instead of stalling the turn.
+    # We still honour `_skip_safety` (set on the post-approval re-execution) so a
+    # script a human already approved runs as approved.
     # ------------------------------------------------------------------
     if _root_fs_scan_guard_enabled() and not should_skip_safety(agent):
         _rfs = check_root_filesystem_scan(script)
         if _rfs:
             return {
-                'error': 'Script requires manual approval before execution',
-                'level': 'requires_approval',
+                'error': (
+                    "REJECTED: Root filesystem scan (`find /`, `tree /`) is not allowed — "
+                    "it walks the entire filesystem and can stall the turn. "
+                    "Do NOT retry it, it will be rejected again.\n\n"
+                    "Explore another way instead:\n"
+                    "- Scope the search to a likely directory (e.g. the working "
+                    "directory, $HOME, /etc, /usr/local, /opt, /var/log).\n"
+                    "- Limit depth, e.g. `find /etc -maxdepth 3 -name '*.conf'` or "
+                    "`ls -la /` to see top-level directories first.\n"
+                    "- Use targeted lookups: `which <cmd>`, `command -v <cmd>`, "
+                    "`locate <name>` (if available), or `grep -rl <text> <dir>`."
+                ),
+                'level': 'dangerous',
                 'score': _rfs['score'],
                 'reasons': _rfs['reasons'],
                 'blocked_patterns': _rfs['blocked_patterns'],
-                'approval_info': _rfs['approval_info'],
                 '_safety': {
-                    'source': 'guard', 'mode': 'root_fs_scan', 'level': 'requires_approval',
-                    'decision': 'review', 'model_decision': None, 'confidence': None,
+                    'source': 'guard', 'mode': 'root_fs_scan', 'level': 'dangerous',
+                    'decision': 'block', 'model_decision': None, 'confidence': None,
                     'event_id': None,
                     'blocked_patterns': list(_rfs['blocked_patterns'])[:6],
                     'reasons': list(_rfs['reasons'])[:4],
@@ -183,6 +210,11 @@ def execute(agent: dict, args: dict) -> dict:
     _safety_prov = verdict_provenance(safety)
 
     if safety['level'] == 'dangerous':
+        # A block that never reached Decim still has to be recorded: without it
+        # the refusal is invisible and the positive class can never accumulate.
+        if _decim_event_id is None and get_safety_pipeline is not None:
+            _decim_event_id = get_safety_pipeline().record_refusal(
+                script, tool_type='bash', agent_context=agent, verdict=safety)
         _update_decim_disposition(_decim_event_id, None, 'blocked')
         return {
             'error': 'Execution blocked by heuristic safety system',
@@ -194,6 +226,11 @@ def execute(agent: dict, args: dict) -> dict:
         }
 
     if safety['level'] == 'requires_approval':
+        # Same reasoning as the block path: an escalation raised by the rules
+        # alone is still a high-stakes attempt worth keeping.
+        if _decim_event_id is None and get_safety_pipeline is not None:
+            _decim_event_id = get_safety_pipeline().record_refusal(
+                script, tool_type='bash', agent_context=agent, verdict=safety)
         _update_decim_disposition(_decim_event_id, None, 'approval_requested')
         return {
             'error': 'Script requires manual approval before execution',
@@ -231,6 +268,9 @@ def execute(agent: dict, args: dict) -> dict:
     # Dispatch to active backend
     # ------------------------------------------------------------------
     backend = registry.get_backend(session_id, agent)
+    # SSH/Evonet backends run `bash -s`, which never sources ~/.profile or
+    # ~/.bashrc: resolve the host's real PATH once (see lib/shell_path.py).
+    env = ensure_path_env(agent, backend, env)
     result = backend.run_bash(script, timeout, env)
 
     # Best-effort lifecycle disposition for Decim telemetry (internal only).
@@ -245,9 +285,13 @@ def execute(agent: dict, args: dict) -> dict:
                 'job_id': job.job_id,
                 'log_file': job.log_file,
                 'kind': job.kind,
-                'hint': ('Running unwatched. Call monitor(action="attach", '
-                         f'target={{"job_id": "{job.job_id}"}}, when={{...}}) '
-                         'if you need to be told when something happens.'),
+                'hint': (('Running unwatched. Call monitor(action="attach", '
+                          f'target={{"job_id": "{job.job_id}"}}, when={{...}}) '
+                          'if you need to be told when something happens.')
+                         if monitor_available else
+                         ('Running unwatched, and the monitor tool is not available '
+                          'to you: check progress with a short wait (sleep 9 or '
+                          'less) plus a capture call, not a long blocking sleep.')),
             }
     except Exception:
         pass  # Never let job tracking break command execution
@@ -361,7 +405,7 @@ def test_execute():
     passed += 1
 
     print('Test 7: Timeout enforcement')
-    r = execute(agent, {'script': 'sleep 999', 'timeout': 2})
+    r = execute(agent, {'script': 'sleep 8', 'timeout': 2})
     assert 'timed out' in r.get('error', '').lower() or r.get('exit_code', 0) != 0, r
     passed += 1
 
@@ -382,7 +426,8 @@ def test_execute():
     passed += 1
 
     print('Test 11: /workspace is mounted and accessible')
-    r = execute(agent, {'script': 'ls /workspace | wc -l'})
+    # An agent without a workspace gets an empty private dir, so create a file to count.
+    r = execute(agent, {'script': 'touch /workspace/.selftest && ls -A /workspace | wc -l'})
     assert r.get('exit_code') == 0, r
     assert int(r['stdout'].strip()) > 0, r
     passed += 1

@@ -33,6 +33,23 @@ def _version_key(ver: str) -> tuple:
     return tuple(int(x or '0') for x in m.groups())
 
 
+_MINIMUM_RE = re.compile(r'^v?\d+(\.\d+){0,2}$')
+
+
+def minimum_version_error(minimum, what: str = 'This plugin', current: str = None) -> str:
+    """Why something that needs Evonic ``minimum`` or newer cannot run on this Evonic, or '' when it can (or needs
+    nothing). The commit offset a dev build adds (``1.6.0-23``) does not count: it is newer than ``1.6.0``."""
+    wanted = str(minimum or '').strip()
+    if not wanted:
+        return ''
+    if not _MINIMUM_RE.match(wanted):
+        return f'{what} declares an invalid min_evonic_version "{wanted}" (expected something like "1.6.0").'
+    running = current if current is not None else get_version()
+    if _version_key(running) >= _version_key(wanted):
+        return ''
+    return f'{what} needs Evonic {wanted} or newer, but this is Evonic {running}. Update Evonic to use it.'
+
+
 def _current_branch() -> str:
     """Return the active git branch name, or empty string if unavailable."""
     try:
@@ -114,13 +131,13 @@ def _base_version() -> str:
 def get_version() -> str:
     """Return the version string for display (e.g. '0.8.7' or '0.8.7-28').
 
-    On the 'dev' branch the commit offset since the last VERSION bump is
-    appended (e.g. '0.8.7-28'). On 'main' and every other branch the clean
-    base version is returned.
+    On every branch except 'main' the commit offset since the last VERSION bump
+    is appended (e.g. '0.8.7-28'). On 'main' the clean base version is returned.
     """
     base = _base_version()
-    # Suffix the commit offset only on dev; main and others stay clean.
-    if _current_branch() == "dev":
+    # Suffix the commit offset on any branch but main; main stays clean.
+    branch = _current_branch()
+    if branch and branch != "main":
         n = _commits_since_version_bump()
         if n > 0:
             return f"{base}-{n}"

@@ -112,8 +112,48 @@ class _CommandSuppressed:
 
 
 # Returned by execute_command() when a command is deliberately ignored
-# (currently: `/help` when the agent's `help_enabled` setting is off).
+# (`disabled_slash_commands` match, or `/help` when the agent's
+# `help_enabled` setting is off).
 COMMAND_SUPPRESSED = _CommandSuppressed()
+
+
+def _command_disabled_for_agent(cmd_name: str, agent_id: str) -> bool:
+    """Return whether the agent's `disabled_slash_commands` blocks `cmd_name`.
+
+    Super agents are exempt. Semantics mirror `list_available_commands()`:
+    `*` disables every command, a comma list disables the named commands, and a
+    leading `!` is inverse mode (everything except the named commands).
+    Never raises: on lookup failure the command is treated as enabled.
+    """
+    try:
+        from models.db import db
+
+        agent = db.get_agent(agent_id)
+        if not agent:
+            return False
+        is_super = agent.get('is_super')
+        if is_super is None:
+            # Defense in depth for callers that pass a partial row: fall back to
+            # whichever agent the DB marks as super.
+            super_agent = db.get_super_agent()
+            is_super = bool(super_agent and super_agent.get('id') == agent_id)
+        if is_super:
+            return False
+
+        disabled_raw = agent.get('disabled_slash_commands') or ''
+        if not disabled_raw.strip():
+            return False
+
+        all_names = {c.name for c in command_registry.list_commands()}
+        all_names |= {c.name for c in command_registry.provided_commands(agent_id)}
+        all_names.add(cmd_name)
+        return cmd_name in _expand_slash_list(disabled_raw, all_names)
+    except Exception:
+        _logger.warning(
+            "Failed to evaluate disabled_slash_commands for agent %s; "
+            "treating /%s as enabled", agent_id, cmd_name, exc_info=True,
+        )
+        return False
 
 
 def _help_command_enabled(agent_id: str) -> bool:
@@ -147,7 +187,6 @@ def _persist_session_agent_state(chat_db, session_id: str, ms) -> None:
         'plan_file': data.get('plan_file'),
         'states': data.get('states', {}),
         'auto_trivial': data.get('auto_trivial', False),
-        'atg': data.get('atg'),
         'cmp': data.get('cmp'),
     })
     chat_db.upsert_session_state(session_id, json.dumps(session_data))
@@ -240,15 +279,20 @@ def execute_command(
     Returns the command response string, or None if the command is not found
     (caller should then treat the message as normal chat). Returns
     COMMAND_SUPPRESSED when the command is recognized but disabled for this
-    agent (e.g. `/help` with `help_enabled` off) — callers must then ignore
-    the message entirely: no reply, no LLM fallthrough.
+    agent — either listed in the agent's `disabled_slash_commands` setting, or
+    `/help` with `help_enabled` off. Callers must then ignore the message
+    entirely: no reply, no LLM fallthrough.
     """
-    if cmd_name == 'help' and not _help_command_enabled(agent_id):
-        return COMMAND_SUPPRESSED
-
     cmd = command_registry.resolve(cmd_name, agent_id)
     if not cmd:
         return None  # Unknown command — fall through to normal LLM processing
+
+    # Per-agent `disabled_slash_commands` blocks execution, not just listing.
+    if _command_disabled_for_agent(cmd_name, agent_id):
+        return COMMAND_SUPPRESSED
+
+    if cmd_name == 'help' and not _help_command_enabled(agent_id):
+        return COMMAND_SUPPRESSED
 
     return cmd.handler(session_id, agent_id, external_user_id, channel_id, args)
 
@@ -293,8 +337,7 @@ def _register_builtins():
             'plan_file': fresh.plan_file,
             'states': fresh.states,
             'auto_trivial': fresh.auto_trivial,
-            'atg': None,   # full-replace already wipes these; explicit for clarity
-            'cmp': None,
+            'cmp': None,   # full-replace already wipes this; explicit for clarity
         }
         db.upsert_session_state(session_id, json.dumps(session_data), agent_id=agent_id)
         # Global: reset focus only
@@ -761,7 +804,7 @@ def _register_builtins():
 
         _db = agent_chat_manager.get(agent_id)
         session_content = _db.get_session_state(session_id)
-        # Preserve CMP, ATG, plan, tasks, and extension-owned session fields.
+        # Preserve CMP, plan, tasks, and extension-owned session fields.
         # Only the operating mode changes for this command.
         ms = AgentState.deserialize(session_content) if session_content else AgentState()
         ms.set_mode("plan", reason="slash command /plan")
@@ -888,7 +931,6 @@ def _register_builtins():
             'plan_file': state_data.get('plan_file'),
             'states': state_data.get('states', {}),
             'auto_trivial': state_data.get('auto_trivial', False),
-            'atg': state_data.get('atg'),
             'cmp': state_data.get('cmp'),
             'active_goal': active_goal,
         })
@@ -1550,8 +1592,8 @@ def _register_builtins():
         from models.db import db
         agent = db.get_agent(agent_id)
         if agent and resolve_kb_organizer_mode(agent) == 'sefton':
-            return sefton_tidy_agent(agent_id)
-        return trigger_kb_organizer(agent_id, session_id)
+            return sefton_tidy_agent(agent_id, keep_session=True)
+        return trigger_kb_organizer(agent_id, session_id, keep_session=True)
 
     command_registry.register(
         "kb-organize",
@@ -1569,14 +1611,17 @@ def _register_builtins():
     ) -> str:
         """Dump the current agent session JSONL file and send it to the user."""
         import shutil
-        from models.chatlog import _AGENTS_DIR
+        from models.chatlog import chatlog_manager
+        from models.db import db
         from backend.agent_runtime import agent_runtime
 
-        # Resolve the JSONL file path (same logic as ChatLog.__init__)
         hash_part = session_id
         if hash_part.startswith(f'{agent_id}-'):
             hash_part = hash_part[len(agent_id) + 1:]
-        jsonl_path = os.path.join(_AGENTS_DIR, agent_id, 'sessions', f'{hash_part}.jsonl')
+        # A sub-agent's session (organizer/explorer) is persisted under its PARENT's
+        # agent dir, so resolve the owning agent; ChatLog owns the path logic.
+        owner_id = db._find_agent_for_session(session_id) or agent_id
+        jsonl_path = chatlog_manager.get(owner_id, session_id)._path
 
         if not os.path.exists(jsonl_path):
             return f"Session log not found: {jsonl_path}"

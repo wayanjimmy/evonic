@@ -20,6 +20,19 @@ for _name in (os.environ.get("EVONIC_LOG_QUIET", "").split(",") + ["httpx", "tel
         logging.getLogger(_name).setLevel(logging.ERROR)
 _log = logging.getLogger(__name__)
 
+# Raise the soft open-file limit. macOS shells default to 256, but every agent
+# whose chat.db has been touched keeps a persistent WAL connection (2-3 FDs),
+# so a busy instance exhausts 256 and fails with "Too many open files".
+if sys.platform != 'win32':
+    try:
+        import resource
+        _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        _target = 10240 if _hard == resource.RLIM_INFINITY else min(_hard, 10240)
+        if _soft != resource.RLIM_INFINITY and _soft < _target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (_target, _hard))
+    except (ValueError, OSError) as e:
+        _log.warning("Could not raise open-file limit: %s", e)
+
 # ---------------------------------------------------------------------------
 # Single-instance guard: acquire exclusive flock on PID file.
 # Prevents a second Evonic server process from starting when invoked
@@ -92,7 +105,7 @@ from routes.history import history_bp
 from routes.sessions import sessions_bp
 from routes.settings import settings_bp
 from routes.skills import skills_bp
-from routes.plugins import plugins_bp
+from routes.plugins import plugins_bp, build_plugin_nav
 from routes.scheduler import scheduler_bp
 from routes.models import models_bp
 from routes.decision_profiles import decision_profiles_bp
@@ -109,6 +122,7 @@ from routes.update import update_bp
 from routes.rtk import rtk_bp
 from routes.realtime import realtime_bp
 from routes.mattermost import mattermost_bp
+from routes.ask_user import ask_user_bp
 from routes.templates import templates_bp
 import config
 from backend.version import get_version
@@ -120,20 +134,30 @@ logging.getLogger('werkzeug').setLevel(logging.ERROR)
 
 app = Flask(__name__)
 
-# Add plugin template directories to Jinja loader
-from jinja2 import ChoiceLoader, FileSystemLoader
+# Plugin template directories are looked up on every render, not once at startup, so a plugin that is
+# uploaded or updated while the server runs can serve its templates without a restart.
+from jinja2 import ChoiceLoader, BaseLoader, FileSystemLoader, TemplateNotFound
 from backend.plugin_lifecycle import PLUGINS_DIR
 from pathlib import Path
-_plugin_template_dirs = []
-if Path(PLUGINS_DIR).exists():
-    for plugin_dir in Path(PLUGINS_DIR).iterdir():
-        tpl_dir = plugin_dir / 'templates'
-        if tpl_dir.exists():
-            _plugin_template_dirs.append(str(tpl_dir))
-app.jinja_loader = ChoiceLoader([
-    app.jinja_loader,
-    FileSystemLoader(_plugin_template_dirs)
-])
+
+
+class PluginTemplateLoader(BaseLoader):
+    def _loaders(self):
+        root = Path(PLUGINS_DIR)
+        if not root.is_dir():
+            return []
+        return [FileSystemLoader(str(d / 'templates')) for d in sorted(root.iterdir()) if (d / 'templates').is_dir()]
+
+    def get_source(self, environment, template):
+        for loader in self._loaders():
+            try:
+                return loader.get_source(environment, template)
+            except TemplateNotFound:
+                continue
+        raise TemplateNotFound(template)
+
+
+app.jinja_loader = ChoiceLoader([app.jinja_loader, PluginTemplateLoader()])
 sock = Sock(app)
 app.secret_key = config.SECRET_KEY
 
@@ -147,14 +171,70 @@ from datetime import timedelta
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=7)
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_HTTPONLY'] = True
+# Static default; the effective value per request is decided by the adaptive
+# session interface installed below (and by backend.cookie_policy.cookie_secure).
 app.config['SESSION_COOKIE_SECURE'] = config.SESSION_COOKIE_SECURE
+
+# Cookies must only be marked Secure when the request really arrived over HTTPS.
+# Browsers silently discard Secure cookies delivered over plain HTTP (anything
+# but localhost), so the session never persists and login loops without errors.
+from backend.cookie_policy import cookie_secure as _cookie_secure  # noqa: E402
+from flask.sessions import SecureCookieSessionInterface as _SCSessionInterface  # noqa: E402
+
+
+class _AdaptiveSessionInterface(_SCSessionInterface):
+    """Session cookie whose ``Secure`` flag follows the request scheme."""
+
+    def get_cookie_secure(self, app):  # noqa: ARG002 - signature matches Flask
+        return _cookie_secure()
+
+
+app.session_interface = _AdaptiveSessionInterface()
 
 # Global upload size limit (defense-in-depth for all endpoints)
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50 MB
 
-# Trust proxy headers from Cloudflare / nginx / any reverse proxy
+# Trust proxy headers only when the direct peer is a configured reverse proxy
+# (config.TRUSTED_PROXIES). Honouring them from anyone lets a client forge its IP.
+import ipaddress
 from werkzeug.middleware.proxy_fix import ProxyFix
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+
+def _parse_trusted_proxies(raw):
+    nets = []
+    for item in (raw or '').split(','):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            print(f"[config] Ignoring invalid TRUSTED_PROXIES entry: {item!r}")
+    return nets
+
+
+class _TrustedProxyFix:
+    def __init__(self, wsgi_app, trusted):
+        self._app = wsgi_app
+        self._fixed = ProxyFix(wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+        self._trusted = trusted
+
+    def _is_trusted(self, peer):
+        try:
+            addr = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        if addr.version == 6 and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in self._trusted)
+
+    def __call__(self, environ, start_response):
+        if self._is_trusted(environ.get('REMOTE_ADDR', '')):
+            return self._fixed(environ, start_response)
+        return self._app(environ, start_response)
+
+
+app.wsgi_app = _TrustedProxyFix(app.wsgi_app, _parse_trusted_proxies(config.TRUSTED_PROXIES))
 
 # Response compression. COMPRESS_STREAMS must stay False so SSE endpoints
 # (/api/realtime/stream, chat streams) are never buffered by compression.
@@ -289,6 +369,7 @@ app.register_blueprint(update_bp)
 app.register_blueprint(rtk_bp)
 app.register_blueprint(realtime_bp)
 app.register_blueprint(mattermost_bp)
+app.register_blueprint(ask_user_bp)
 app.register_blueprint(templates_bp)
 
 
@@ -639,7 +720,7 @@ def inject_config():
 
 @app.context_processor
 def inject_plugin_nav():
-    return {'plugin_nav_items': plugin_manager.get_nav_items()}
+    return {'plugin_nav': build_plugin_nav(plugin_manager.get_nav_items(), request.path)}
 
 
 @app.context_processor
@@ -688,7 +769,7 @@ def _close_db_connection(exc):
 def _csrf_exempt(path):
     """Return True if the path should skip CSRF validation."""
     if path in ('/login', '/logout', '/two-factor', '/setup',
-                '/api/health', '/api/connector/pair',
+                '/api/health', '/api/connector/pair', '/api/connector/join',
                 '/api/internal/skills/muktamar-agent/verify-token',
                 '/api/setup', '/api/setup/test-connection', '/api/setup/docker-status'):
         return True
@@ -700,12 +781,27 @@ def _csrf_exempt(path):
     return False
 
 
+_CLI_TOKEN_PATHS = re.compile(
+    r'^/api/(agents/[^/]+/chat(/(session|approve))?|realtime/stream|sessions/[^/]+/stop)$'
+)
+
+
+def _cli_token_ok():
+    """True when the request carries the local CLI Bearer token on an allowed path."""
+    header = request.headers.get('Authorization', '')
+    if not header.startswith('Bearer ') or not _CLI_TOKEN_PATHS.match(request.path):
+        return False
+    return secrets.compare_digest(header[7:].strip(), config.cli_api_token())
+
+
 @app.before_request
 def csrf_protect():
     """Double-submit cookie CSRF protection for all state-changing requests."""
     if request.method in ('GET', 'HEAD', 'OPTIONS'):
         return None
     if _csrf_exempt(request.path):
+        return None
+    if _cli_token_ok():
         return None
     if app.testing or os.environ.get('PYTEST_CURRENT_TEST'):
         return None
@@ -744,7 +840,7 @@ def set_csrf_cookie(response):
             'csrf_token', token,
             httponly=False,
             samesite='Lax',
-            secure=not config.FORCE_INSECURE_COOKIES,
+            secure=_cookie_secure(),
             path='/',
             max_age=604800,
         )
@@ -772,6 +868,8 @@ def enforce_auth():
         return None  # Baileys sidecar calls this from localhost
     if request.path == '/api/connector/pair':
         return None  # Evonet pairing is unauthenticated (uses pairing code)
+    if request.path == '/api/connector/join':
+        return None  # Evonet join is unauthenticated (uses the global join token)
     if request.path.endswith('/download-binary') and request.path.startswith('/api/workplaces/'):
         return None  # Evonet binary download is unauthenticated (uses embedded connector_token)
     if request.path == '/ws/connector':
@@ -803,7 +901,7 @@ def enforce_auth():
         return redirect('/setup')
 
     # --- Normal auth enforcement (super agent exists) ---
-    if session.get('authenticated'):
+    if session.get('authenticated') or _cli_token_ok():
         return None
     # Allow public history access if enabled (read-only routes only)
     if db.get_setting('public_history', '0') == '1':
@@ -830,6 +928,25 @@ if __name__ == '__main__':
 #        _log.info("LLM API Key  : %s", masked_key)
 #    else:
 #        _log.info("LLM Model    : No default model configured in database")
+    if not config.FORCE_INSECURE_COOKIES:
+        _log.info(
+            "Cookie security: Secure cookies are issued for HTTPS requests only. "
+            "Reach the dashboard over HTTPS (or through a TLS-terminating proxy) — "
+            "plain HTTP works but leaves the session cookie unprotected."
+        )
+    else:
+        _log.warning(
+            "FORCE_INSECURE_COOKIES=1: session and CSRF cookies are sent without "
+            "the Secure flag. Do not expose this instance to untrusted networks."
+        )
+    if not config.ADMIN_PASSWORD_HASH and db.has_super_agent():
+        from backend.setup import ensure_admin_password, initial_admin_password_path
+        if ensure_admin_password():
+            _log.warning(
+                "No admin password was set, so one was generated. Read it from %s "
+                "and change it with `evonic pass`.", initial_admin_password_path()
+            )
+
     app.run(
         host=config.HOST,
         port=config.PORT,

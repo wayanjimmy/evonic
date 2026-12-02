@@ -25,6 +25,23 @@ from models.db import db
 DEFAULT_PLATFORM_TIMEZONE = "UTC"
 DEFAULT_SUPER_AGENT_NAME = "Super Agent"
 
+#: Capabilities every freshly created super agent starts with.
+#:
+#: The super agent is the platform's default operator, so media handling is
+#: on out of the box instead of being opt-in per agent:
+#:   * ``vision_enabled``      — can receive/analyse images
+#:   * ``audio_enabled``       — can receive/transcribe audio
+#:   * ``attachments_enabled`` — files sent through a channel are saved and
+#:                               readable by the agent (``read_attachment``)
+#:
+#: These are only *initial* values: the flags stay fully togglable per agent
+#: in the General tab after setup.
+SUPER_AGENT_DEFAULT_CAPABILITIES = {
+    "vision_enabled": 1,
+    "audio_enabled": 1,
+    "attachments_enabled": 1,
+}
+
 # ---------------------------------------------------------------------------
 # Provider defaults
 # ---------------------------------------------------------------------------
@@ -204,51 +221,6 @@ def check_docker_available() -> dict:
         return {"available": False, "message": f"Docker check failed: {e}"}
 
 
-def build_sandbox_image() -> dict:
-    """Build the Docker sandbox image from docker/tools/Dockerfile.
-    Returns {'success': bool, 'message': str}."""
-    dockerfile_path = os.path.join(config.BASE_DIR, "docker", "tools", "Dockerfile")
-    if not os.path.isfile(dockerfile_path):
-        return {
-            "success": False,
-            "message": f"Dockerfile not found at {dockerfile_path}",
-        }
-
-    image_tag = config.SANDBOX_IMAGE
-    try:
-        result = subprocess.run(
-            [
-                "docker",
-                "build",
-                "-t",
-                image_tag,
-                "-f",
-                dockerfile_path,
-                os.path.join(config.BASE_DIR, "docker", "tools"),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=600,  # 10 min timeout for image build
-        )
-        if result.returncode == 0:
-            return {
-                "success": True,
-                "message": f"Docker image {image_tag} built successfully",
-            }
-        # Capture last few lines of error
-        stderr_tail = (
-            "\n".join(result.stderr.strip().split("\n")[-5:])
-            if result.stderr.strip()
-            else "(no output)"
-        )
-        return {
-            "success": False,
-            "message": f"Docker build failed (exit {result.returncode}): {stderr_tail}",
-        }
-    except subprocess.TimeoutExpired:
-        return {"success": False, "message": "Docker build timed out after 10 minutes"}
-    except Exception as e:
-        return {"success": False, "message": f"Docker build error: {e}"}
 
 
 def test_connection(base_url: str, api_key: str = None) -> dict:
@@ -325,8 +297,9 @@ def build_system_prompt(tone_text: str = "") -> str:
             base_prompt = f.read()
 
     if "{communication_style}" in base_prompt:
-        return base_prompt.replace("{communication_style}", tone_text.strip())
-    return base_prompt
+        base_prompt = base_prompt.replace("{communication_style}", tone_text.strip())
+    # Defensive: an unresolved style placeholder must never reach the model.
+    return base_prompt.replace("{communication_style}", "")
 
 
 def _derive_agent_id(name: str) -> str:
@@ -372,13 +345,13 @@ _DEFAULT_SETTINGS = [
     # operation always falls back to the deterministic HMADS pipeline.
     ("decim_safety.enabled", "0"),
     ("decim_safety.mode", "off"),
-    ("decim_safety.provider", "systemone"),
     ("decim_safety.request_timeout_ms", "1500"),
     ("decim_safety.minimum_confidence", "0.90"),
     ("decim_safety.max_payload_chars", "12000"),
     ("decim_safety.circuit_breaker_failures", "3"),
     ("decim_safety.circuit_breaker_cooldown_seconds", "60"),
     ("decim_safety.record_enforce_events", "0"),
+    ("decim_safety.hmads_floor", "0"),
     ("decim_safety.retention_days", "30"),
 ]
 
@@ -530,6 +503,9 @@ def run_setup(
                 "is_super": True,
                 "workspace": config.BASE_DIR,
                 "sandbox_enabled": 1 if sandbox_enabled else 0,
+                # Vision, audio and attachments are ON for the super agent
+                # from the very first boot (see the constant's docstring).
+                **SUPER_AGENT_DEFAULT_CAPABILITIES,
             }
         )
 
@@ -607,13 +583,16 @@ def run_setup(
             except (json.JSONDecodeError, IOError):
                 pass
 
-        # 9. Persist admin password to .env
+        # 9. Persist admin password to .env (and apply it to this process so the
+        #    credential works immediately — config is read once at import time).
         if password:
             from werkzeug.security import generate_password_hash
 
             pw_hash = generate_password_hash(password, method="pbkdf2:sha256")
             env_path = os.path.join(config.BASE_DIR, ".env")
             _update_env_var(env_path, "ADMIN_PASSWORD_HASH", pw_hash)
+            apply_admin_password_hash(pw_hash)
+            clear_initial_admin_password()
 
         # Memory-engine awareness: surface whether evomem is ready or FTS5 is used.
         try:
@@ -651,130 +630,55 @@ def run_setup(
         return {"error": str(e)}
 
 
-def run_reconfigure(
-    provider: str,
-    model_name: str,
-    base_url: str,
-    api_key: str,
-    language: str = "english",
-    sandbox_enabled: bool = False,
-    password: str = "",
-) -> dict:
+
+
+def apply_admin_password_hash(pw_hash: str) -> None:
+    """Make *pw_hash* effective in the running process, not only in ``.env``.
+
+    ``config.ADMIN_PASSWORD_HASH`` is read once at import time, so writing the
+    hash to ``.env`` alone leaves a running server authenticating against the old
+    (often empty) value until it restarts.
     """
-    Reconfigure an existing Evonic setup:
-    1. Update or create LLM model entry in DB and set as default
-    2. Build new system prompt with language
-    3. Update super agent's system prompt
-    4. Update agent sandbox setting
-    5. Store settings (language, sandbox)
-    6. Update admin password if provided
+    os.environ["ADMIN_PASSWORD_HASH"] = pw_hash
+    config.ADMIN_PASSWORD_HASH = pw_hash
 
-    Returns {'success': True, 'agent_id': str} or {'error': str}.
-    Errors if super agent does not exist (must run setup first).
+
+def initial_admin_password_path() -> str:
+    """File holding a generated admin password until the user picks their own."""
+    return os.path.join(config.BASE_DIR, "data", "initial_admin_password")
+
+
+def ensure_admin_password():
+    """Guarantee the instance has an admin password.
+
+    Returns ``None`` when one is already configured. Otherwise generates a
+    random password, stores its hash in ``.env`` (applied to this process
+    too), saves the plaintext to ``data/initial_admin_password`` (0600) and
+    returns it so the caller can show it to the operator.
     """
-    from routes.agents import _write_system_prompt
+    if config.ADMIN_PASSWORD_HASH:
+        return None
+    from werkzeug.security import generate_password_hash
 
-    # Must have super agent
-    if not db.has_super_agent():
-        return {"error": 'Super agent does not exist. Run "evonic setup" first.'}
+    password = secrets.token_urlsafe(12)
+    pw_hash = generate_password_hash(password, method="pbkdf2:sha256")
+    _update_env_var(os.path.join(config.BASE_DIR, ".env"), "ADMIN_PASSWORD_HASH", pw_hash)
+    apply_admin_password_hash(pw_hash)
 
-    # Validate language
-    if language not in LANGUAGE_PRESETS:
-        language = "english"
+    path = initial_admin_password_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(password + "\n")
+    return password
 
-    # Validate provider and model
-    if not provider or provider not in PROVIDER_DEFAULTS:
-        return {"error": f"Unknown provider: {provider}"}
-    if not model_name.strip():
-        return {"error": "Model name is required"}
 
-    provider_cfg = PROVIDER_DEFAULTS[provider]
-    resolved_base_url = (base_url or provider_cfg["base_url"]).rstrip("/")
-
+def clear_initial_admin_password() -> None:
+    """Drop the generated-password file once the user has chosen their own."""
     try:
-        # 1a. Ensure provider exists in providers table
-        if not db.get_provider(provider):
-            db.create_provider({
-                "id": provider,
-                "name": provider_cfg.get("label", provider),
-                "type": provider_cfg.get("type", "remote"),
-                "base_url": resolved_base_url,
-                "api_key": api_key or "",
-                "api_format": provider_cfg.get("api_format", "openai"),
-            })
-        elif api_key:
-            db.update_provider(provider, {"api_key": api_key, "base_url": resolved_base_url})
-
-        # 1b. Update or create model in DB as default
-        # Derive api_format: ollama + local → openai, ollama + remote → ollama native
-        if provider == "ollama" and "ollama.com" in resolved_base_url:
-            model_api_format = "ollama"
-            model_type = "remote"
-        else:
-            model_api_format = provider_cfg.get("api_format", "openai")
-            model_type = provider_cfg["type"]
-        model_data = {
-            "name": f"{provider_cfg['label']} ({model_name})",
-            "type": model_type,
-            "provider": provider,
-            "base_url": resolved_base_url,
-            "api_key": api_key or "",
-            "model_name": model_name,
-            "is_default": 1,
-            "enabled": 1,
-            "api_format": model_api_format,
-        }
-        # Look up by new-format id first, then the legacy setup_<provider> id
-        existing_model = db.get_model_by_id(
-            f"{provider}/{model_name}"
-        ) or db.get_model_by_id(f"setup_{provider}")
-        if existing_model:
-            # Update preserves the user's manual thinking toggle
-            db.update_model(existing_model["id"], model_data)
-        else:
-            model_data["thinking"] = 1 if provider_cfg.get("default_thinking") else 0
-            db.create_model(model_data)
-
-        # 2. Build new system prompt (with language)
-        base_prompt = build_system_prompt()
-        lang_cfg = LANGUAGE_PRESETS.get(language, LANGUAGE_PRESETS["english"])
-        full_prompt = base_prompt + "\n" + lang_cfg["instruction"] + "\n"
-
-        # 3. Get super agent and update
-        super_agent = db.get_super_agent()
-        agent_id = super_agent["id"]
-
-        # Write SYSTEM.md on disk
-        _write_system_prompt(agent_id, full_prompt)
-
-        # Update system_prompt in DB directly (update_agent does not allow it)
-        with db._connect() as conn:
-            conn.execute(
-                "UPDATE agents SET system_prompt = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (full_prompt, agent_id),
-            )
-            conn.commit()
-
-        # 4. Update agent sandbox setting
-        db.update_agent(agent_id, {"sandbox_enabled": 1 if sandbox_enabled else 0})
-
-        # 5. Store settings
-        db.set_setting("agent_language", language)
-        db.set_setting("sandbox_default_enabled", "1" if sandbox_enabled else "0")
-        _seed_default_settings()
-
-        # 6. Update admin password if provided
-        if password:
-            from werkzeug.security import generate_password_hash
-
-            pw_hash = generate_password_hash(password, method="pbkdf2:sha256")
-            env_path = os.path.join(config.BASE_DIR, ".env")
-            _update_env_var(env_path, "ADMIN_PASSWORD_HASH", pw_hash)
-
-        return {"success": True, "agent_id": agent_id}
-
-    except Exception as e:
-        return {"error": str(e)}
+        os.unlink(initial_admin_password_path())
+    except FileNotFoundError:
+        pass
 
 
 def _update_env_var(env_path, key, value):

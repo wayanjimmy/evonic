@@ -3,6 +3,13 @@
 SystemOne deliberately uses its questions wire contract; it is never lowered to
 an OpenAI chat-completions request.  This module is the only generic decision
 consumer that knows that private protocol.
+
+Cloudflare Workers AI's Clef (``@cf/cloudflare/clef``, ``clef-flash``) speaks the same contract (``noul`` / ``choice`` /
+``score`` questions, answers with probabilities and a confidence), so it is served by this adapter with three
+differences, applied only when the model's Model ID names a Clef model: the request carries ``model``, holds only the
+fields Clef defines, and puts a ``score`` question's levels in ``criteria`` (an ordered list; the answer is then a level
+that is scaled back to the field's own bounds); and the answer may come inside Cloudflare's ``{"result": ...}`` wrapper
+(unwrapped for every provider).
 """
 from __future__ import annotations
 
@@ -29,9 +36,55 @@ def _error(invocation: DecisionInvocation, code: DecisionErrorCode, message: str
                           TimingMetadata(0), 1, error=DecisionError(code, message, retryable))
 
 
+CLEF_MODELS = ("clef", "clef-flash")
+CLEF_MAX_LEVELS = 10
+CLEF_DEFAULT_LEVELS = 5
+
+
+def clef_model(model_name: Any) -> str | None:
+    """``clef`` or ``clef-flash`` out of a Model ID such as ``@cf/cloudflare/clef``; None for any other model."""
+    name = str(model_name or "").strip().rsplit("/", 1)[-1].lower()
+    return name if name in CLEF_MODELS else None
+
+
+def _clef_levels(field: DecisionField) -> int:
+    """How many levels a score field is put to Clef as: one per whole step when the bounds are whole numbers."""
+    span = (field.maximum or 0.0) - (field.minimum or 0.0)
+    if span > 0 and float(span).is_integer() and 1 <= span <= CLEF_MAX_LEVELS - 1:
+        return int(span) + 1
+    return CLEF_DEFAULT_LEVELS
+
+
+def _clef_level_value(field: DecisionField, level: float) -> float:
+    """A Clef level (0 is the lowest) on the field's own scale."""
+    minimum, maximum = float(field.minimum or 0.0), float(field.maximum or 0.0)
+    return minimum + (maximum - minimum) * (level / (_clef_levels(field) - 1))
+
+
+# SystemOne's native question types are choice, score and ``noul``: a true/false statement that is
+# answered with the probability (0..1) that it is true. Evonic's ``boolean`` field kind maps to it.
+_NATIVE_TYPE = {FieldKind.CHOICE: "choice", FieldKind.BOOLEAN: "noul", FieldKind.SCORE: "score"}
+
+
+def _clef_question(field: DecisionField) -> dict[str, Any]:
+    """The question as Clef defines it: type, instructions and criteria only."""
+    question: dict[str, Any] = {
+        "type": _NATIVE_TYPE[field.kind],
+        "instructions": field.description or f"Return the {field.key} decision field.",
+    }
+    if field.kind is FieldKind.CHOICE:
+        question["criteria"] = {choice: field.description or choice for choice in field.choices}
+    elif field.kind is FieldKind.SCORE:
+        levels = _clef_levels(field)
+        question["criteria"] = [
+            f"{_clef_level_value(field, level):g}" + (" (lowest)" if level == 0 else " (highest)" if level == levels - 1 else "")
+            for level in range(levels)]
+    return question
+
+
 def _question(field: DecisionField) -> dict[str, Any]:
     question: dict[str, Any] = {
-        "type": field.kind.value,
+        "type": _NATIVE_TYPE[field.kind],
         "instructions": field.description or f"Return the {field.key} decision field.",
         "required": field.required,
         "nullable": field.nullable,
@@ -46,8 +99,15 @@ def _question(field: DecisionField) -> dict[str, Any]:
     return question
 
 
-def lower_questions_request(invocation: DecisionInvocation) -> dict[str, Any]:
-    """Lower a generic invocation into the native, versioned SystemOne shape."""
+def lower_questions_request(invocation: DecisionInvocation, model_name: Any = None) -> dict[str, Any]:
+    """Lower a generic invocation into the native, versioned SystemOne shape (Clef's, for a Clef model)."""
+    clef = clef_model(model_name)
+    if clef:
+        return {
+            "model": clef,
+            "state": json.dumps(invocation.input_context, sort_keys=True, separators=(",", ":")),
+            "questions": {field.key: _clef_question(field) for field in invocation.schema.fields},
+        }
     return {
         "state": json.dumps(invocation.input_context, sort_keys=True, separators=(",", ":")),
         "context": {
@@ -92,6 +152,40 @@ def _answer_value(answer: Mapping[str, Any], field: DecisionField) -> Any:
     return answer.get(key)
 
 
+def _noul_probability(answer: Mapping[str, Any], field: DecisionField) -> float | None:
+    """The probability that a boolean statement is true, when the provider answered natively."""
+    if field.kind is not FieldKind.BOOLEAN or "value" in answer or "boolean" in answer or "noul" not in answer:
+        return None
+    probability = _unit(answer.get("noul"))
+    if probability is None:
+        raise ValueError("noul out of range")
+    return probability
+
+
+def _clef_score(answer: Mapping[str, Any], field: DecisionField) -> tuple[float, tuple[DecisionCandidate, ...]]:
+    """Clef answers a score question with a level (0 is the lowest, it can fall between levels): scale it back."""
+    level = answer.get("score")
+    if isinstance(level, bool) or not isinstance(level, (int, float)) or not 0 <= level <= _clef_levels(field) - 1:
+        raise ValueError("score level out of range")
+    candidates: list[DecisionCandidate] = []
+    probabilities = answer.get("probabilities")
+    if isinstance(probabilities, Mapping):
+        try:
+            candidates = [DecisionCandidate(_clef_level_value(field, float(index)), None, _unit(probability))
+                          for index, probability in probabilities.items()]
+        except (TypeError, ValueError):
+            candidates = []                          # levels not named by number: the value alone is enough
+    return _clef_level_value(field, float(level)), tuple(candidates)
+
+
+def _usage(body: Mapping[str, Any]) -> Mapping[str, int] | None:
+    usage = body.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    out = {key: value for key, value in usage.items() if isinstance(value, int) and not isinstance(value, bool)}
+    return out or None
+
+
 @dataclass
 class SystemOneQuestionsDecisionAdapter:
     """Bounded native SystemOne decision client with normalized provenance."""
@@ -106,7 +200,8 @@ class SystemOneQuestionsDecisionAdapter:
         endpoint = str(self.model.get("endpoint") or self.model.get("base_url") or "").rstrip("/")
         if not endpoint:
             return _error(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE, "SystemOne provider is not configured.")
-        payload = lower_questions_request(invocation)
+        clef = clef_model(self.model.get("model_name"))
+        payload = lower_questions_request(invocation, self.model.get("model_name"))
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if len(encoded) > MAX_REQUEST_BYTES:
             return _error(invocation, DecisionErrorCode.INVALID_REQUEST, "SystemOne request exceeds the payload limit.")
@@ -120,7 +215,7 @@ class SystemOneQuestionsDecisionAdapter:
                 return _error(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE, "SystemOne redirected the request.")
             if response.status_code >= 400:
                 return _error(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE,
-                              "SystemOne provider is unavailable.", retryable=response.status_code >= 500)
+                              "SystemOne provider is unavailable.", retryable=response.status_code >= 500 or response.status_code == 429)
             chunks: list[bytes] = []
             total = 0
             for chunk in response.iter_content(8192):
@@ -130,6 +225,10 @@ class SystemOneQuestionsDecisionAdapter:
                 chunks.append(chunk)
             raw = b"".join(chunks)
             body = json.loads(raw)
+            if isinstance(body, Mapping) and "answers" not in body and isinstance(body.get("result"), Mapping):
+                if body.get("success") is False:
+                    raise ValueError("provider reported a failure")
+                body = body["result"]                # the Cloudflare API wraps what a model returns
             answers = body.get("answers") if isinstance(body, Mapping) else None
             if not isinstance(answers, Mapping):
                 raise ValueError("answers missing")
@@ -142,14 +241,24 @@ class SystemOneQuestionsDecisionAdapter:
                     raise ValueError("answer missing")
                 confidence = _unit(answer.get("confidence"))
                 candidates = _candidates(answer.get("candidates", answer.get("probabilities")))
-                if confidence is None:
+                probability = _noul_probability(answer, field)
+                if clef and field.kind is FieldKind.SCORE:
+                    selected, candidates = _clef_score(answer, field)
+                elif probability is not None:
+                    # P(true) decides the value; the confidence is how far it is from a coin flip's other side.
+                    selected = probability >= 0.5
+                    candidates = (DecisionCandidate(True, None, probability),
+                                  DecisionCandidate(False, None, 1.0 - probability))
+                    confidence = probability if selected else 1.0 - probability
+                else:
                     selected = _answer_value(answer, field)
-                    confidence = next((item.probability for item in candidates if item.value == selected and item.probability is not None), None)
-                fields.append(DecisionFieldResult(field.key, _answer_value(answer, field), confidence, candidates))
-            model_id = body.get("model_id") if isinstance(body.get("model_id"), str) else None
+                    if confidence is None:
+                        confidence = next((item.probability for item in candidates if item.value == selected and item.probability is not None), None)
+                fields.append(DecisionFieldResult(field.key, selected, confidence, candidates))
+            model_id = body.get("model_id") if isinstance(body.get("model_id"), str) else None   # not "model": llama.cpp puts its file path there
             elapsed_ms = int((time.monotonic() - started) * 1000)
             result = DecisionResult(invocation.profile, invocation.schema.version, tuple(fields),
-                                    ProviderMetadata(str(self.model.get("provider") or "systemone"), model_id or str(self.model.get("id") or "systemone")),
+                                    ProviderMetadata(str(self.model.get("provider") or "systemone"), model_id or str(self.model.get("id") or "systemone"), usage=_usage(body)),
                                     TimingMetadata(elapsed_ms, elapsed_ms), 1)
             return validate_result(invocation.schema, result)
         except requests.Timeout:

@@ -88,9 +88,14 @@ def setup_module(module):
     _models_stub = types.ModuleType('models')
     _models_stub.__path__ = [os.path.join(_repo_root, 'models')]
     # Submodules that conftest's isolate_agent_dirs fixture monkeypatches by
-    # name (models.chat / models.chatlog) must be present as attributes.
-    _models_stub.chat = mock.MagicMock()
-    _models_stub.chatlog = mock.MagicMock()
+    # name (models.chat / models.chatlog) must be present as attributes. Plain
+    # modules, not MagicMocks: since pytest 9.2, monkeypatch.undo() deletes an
+    # attribute it does not find in the target's __dict__, and a deleted
+    # MagicMock child then raises AttributeError for every later test.
+    _models_stub.chat = types.ModuleType('models.chat')
+    _models_stub.chat.AGENTS_DIR = _models_stub.chat.SUB_AGENTS_TMP_DIR = ''
+    _models_stub.chatlog = types.ModuleType('models.chatlog')
+    _models_stub.chatlog._AGENTS_DIR = ''
     sys.modules['models'] = _models_stub
 
     _notifier_stub = types.ModuleType('backend.agent_runtime.notifier')
@@ -237,10 +242,14 @@ class TestExecSendAgentMessage(unittest.TestCase):
     def setUp(self):
         from backend.tools.agent_messaging import (
             _rate_limit_buckets, _global_rate_limit_buckets, _fanout_buckets,
+            _duplicate_buckets,
         )
         _rate_limit_buckets.clear()
         _global_rate_limit_buckets.clear()
         _fanout_buckets.clear()
+        # Tests reuse the same sender/target/message; the 60 s duplicate
+        # guard would otherwise refuse every call after the first.
+        _duplicate_buckets.clear()
 
     def _call(self, args, agent_context=None):
         from backend.tools.agent_messaging import _exec_send_agent_message
@@ -302,6 +311,75 @@ class TestExecSendAgentMessage(unittest.TestCase):
         self.assertTrue(result.get('success'))
         self.assertEqual(result.get('reply'), 'Hello immediately')
         self.assertFalse(result.get('timed_out', False))
+
+    def test_oneshot_sender_waits_for_reply_and_is_never_forwarded(self):
+        """From a one-shot session the reply is awaited in the call and never routed to a human chat."""
+        from backend.tools.agent_messaging import _on_final_answer
+
+        concurrency_stub = types.ModuleType('backend.agent_runtime.concurrency')
+        concurrency_stub.paused_model_gate = nullcontext
+        sent = []
+
+        def immediate_reply(**kwargs):
+            sent.append(kwargs)
+            with mock.patch(
+                'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+                return_value=kwargs['metadata'],
+            ):
+                _on_final_answer({
+                    'external_user_id': '__agent__agent_a',
+                    'agent_id': 'agent_b',
+                    'session_id': 'delegated-session',
+                    'answer': 'Yes, that one is mine',
+                })
+            return {'success': True}
+
+        target = _make_target_agent()
+        with mock.patch('backend.tools.agent_messaging.db.get_agent', return_value=target), \
+             mock.patch('backend.agent_runtime.notifier.notify_agent', side_effect=immediate_reply), \
+             mock.patch('backend.agent_report_to.resolve_report_to_from_context') as resolve, \
+             mock.patch.dict(sys.modules, {
+                 'backend.agent_runtime.concurrency': concurrency_stub,
+             }):
+            result = self._call({
+                'target_agent_id': 'agent_b',
+                'message': 'Do you look after the web server?',
+            }, agent_context=_make_agent_context(user_id='__agent__oneshot__someplugin_ab12', session_id='oneshot-session'))
+
+        self.assertTrue(result.get('success'))
+        self.assertEqual(result.get('reply'), 'Yes, that one is mine')
+        resolve.assert_not_called()
+        self.assertEqual(len(sent), 1)                 # only the question itself; the reply is not forwarded anywhere
+        meta = sent[0]['metadata']
+        self.assertTrue(meta.get('skip_auto_forward'))
+        self.assertIsNone(meta.get('report_to_id'))
+        self.assertNotIn('session_id', meta)
+
+    def test_oneshot_sender_timeout_says_no_reply_will_come(self):
+        concurrency_stub = types.ModuleType('backend.agent_runtime.concurrency')
+        concurrency_stub.paused_model_gate = nullcontext
+        target = _make_target_agent()
+        with mock.patch('backend.tools.agent_messaging.db.get_agent', return_value=target), \
+             mock.patch('backend.agent_runtime.notifier.notify_agent', return_value={'success': True}), \
+             mock.patch('backend.tools.agent_messaging._WAIT_TIMEOUT_MIN', 0), \
+             mock.patch.dict(sys.modules, {
+                 'backend.agent_runtime.concurrency': concurrency_stub,
+             }):
+            result = self._call({
+                'target_agent_id': 'agent_b',
+                'message': 'Hello',
+                'wait_timeout': 0,
+            }, agent_context=_make_agent_context(user_id='__agent__oneshot__someplugin_cd34'))
+        self.assertTrue(result.get('timed_out'))
+        self.assertIn('No reply', result.get('tip', ''))
+
+    def test_normal_session_stays_async(self):
+        target = _make_target_agent()
+        with mock.patch('backend.tools.agent_messaging.db.get_agent', return_value=target), \
+             mock.patch('backend.agent_runtime.notifier.notify_agent') as mock_notify:
+            result = self._call({'target_agent_id': 'agent_b', 'message': 'Hello'})
+        self.assertIn('Message sent', result.get('message', ''))
+        self.assertNotIn('skip_auto_forward', mock_notify.call_args.kwargs['metadata'])
 
     def test_self_messaging_blocked(self):
         """Agent cannot message itself."""
@@ -614,10 +692,14 @@ class TestMetadataInjection(unittest.TestCase):
     def setUp(self):
         from backend.tools.agent_messaging import (
             _rate_limit_buckets, _global_rate_limit_buckets, _fanout_buckets,
+            _duplicate_buckets,
         )
         _rate_limit_buckets.clear()
         _global_rate_limit_buckets.clear()
         _fanout_buckets.clear()
+        # Tests reuse the same sender/target/message; the 60 s duplicate
+        # guard would otherwise refuse every call after the first.
+        _duplicate_buckets.clear()
 
     def _call(self, args, agent_context=None):
         from backend.tools.agent_messaging import _exec_send_agent_message
@@ -630,8 +712,9 @@ class TestMetadataInjection(unittest.TestCase):
         ids = set()
         with mock.patch('backend.tools.agent_messaging.db.get_agent', return_value=target), \
              mock.patch('backend.agent_runtime.notifier.notify_agent'):
-            for _ in range(5):
-                result = self._call({'target_agent_id': 'agent_b', 'message': 'Hi'})
+            for i in range(5):
+                # Distinct messages: identical ones are refused by the duplicate guard.
+                result = self._call({'target_agent_id': 'agent_b', 'message': f'Hi {i}'})
                 ids.add(result['reply_to_id'])
         self.assertEqual(len(ids), 5, "Each call must produce a unique reply_to_id")
 
@@ -981,6 +1064,61 @@ class TestOnFinalAnswer(unittest.TestCase):
             'sess_001', agent_id='agent_b', sender_agent_id='agent_a',
         )
 
+    def test_agent_session_forward_not_remembered_when_session_is_gone(self):
+        """A reply into a vanished agent session must not open a memory-eligible one.
+
+        A Privnt verification session is created with ``save_memory=False`` and
+        removed after its TTL. If a late answer is forwarded after that, the
+        forward must not create a fresh session that would remember the
+        read-only verification conversation.
+        """
+        metadata = {
+            'from_agent_id': 'agent_a',
+            'report_to_id': '__agent__privnt_verify_x',
+        }
+        target_agent = _make_target_agent(agent_id='agent_b', name='Agent B')
+        with mock.patch(
+            'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+            return_value=metadata,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.get_session_id',
+            return_value=None,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.get_agent',
+            return_value=target_agent,
+        ), mock.patch(
+            'backend.agent_runtime.notifier.notify_agent',
+        ) as mock_notify:
+            self._call(self._build_data(answer='verdict'))
+
+        kwargs = mock_notify.call_args.kwargs
+        self.assertEqual(kwargs.get('external_user_id'), '__agent__privnt_verify_x')
+        self.assertNotIn('session_id', kwargs)
+        self.assertFalse(kwargs.get('save_memory'))
+
+    def test_agent_session_forward_keeps_flags_of_existing_session(self):
+        """An existing chain session governs its own memory flags unchanged."""
+        metadata = {
+            'from_agent_id': 'agent_a',
+            'report_to_id': '__agent__privnt_verify_x',
+        }
+        target_agent = _make_target_agent(agent_id='agent_b', name='Agent B')
+        with mock.patch(
+            'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+            return_value=metadata,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.get_session_id',
+            return_value='aisyah-privnt-verify-x',
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.get_agent',
+            return_value=target_agent,
+        ), mock.patch(
+            'backend.agent_runtime.notifier.notify_agent',
+        ) as mock_notify:
+            self._call(self._build_data(answer='verdict'))
+
+        self.assertTrue(mock_notify.call_args.kwargs.get('save_memory'))
+
     def test_auto_forward_uses_parent_db_for_subagent(self):
         """Sub-agent replies resolve request metadata from the parent's chat DB."""
         metadata = {
@@ -1145,6 +1283,127 @@ class TestOnFinalAnswer(unittest.TestCase):
         mock_notify.assert_called_once()
         forwarded_meta = mock_notify.call_args.kwargs.get('metadata', {})
         self.assertEqual(forwarded_meta.get('agent_message_depth'), 0)
+
+
+# -------------------------------------------------------
+# _on_final_answer — pending-escalation suppression
+# -------------------------------------------------------
+
+class TestOnFinalAnswerEscalationSuppression(unittest.TestCase):
+    """The auto-forward must never collide with a pending human escalation.
+
+    An escalation delivered into A's human session owns the next inbound human
+    reply. Forwarding A's own answer there would make the runtime consume the
+    correlation and echo A's text back to the delegated agent as a fake human
+    answer (observed in siwa-d1ea6763).
+    """
+
+    human_meta = {
+        'from_agent_id': 'agent_a',
+        'report_to_id': 'user_123',
+        'report_to_channel_id': 'channel-1',
+        'session_id': 'human-session',
+        'agent_message_depth': 1,
+    }
+
+    def _call(self, answer='Task done!'):
+        from backend.tools.agent_messaging import _on_final_answer
+        _on_final_answer({
+            'external_user_id': '__agent__agent_a',
+            'agent_id': 'agent_b',
+            'session_id': 'delegated-session',
+            'answer': answer,
+        })
+
+    def test_pending_escalation_suppresses_auto_forward(self):
+        """Escalate then finish the turn: no forward, no consumption."""
+        with mock.patch(
+            'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+            return_value=self.human_meta,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.has_pending_user_escalation',
+            return_value=True,
+        ) as probe, mock.patch(
+            'backend.tools.agent_messaging.db.consume_pending_user_escalation',
+        ) as consume, mock.patch(
+            'backend.agent_runtime.notifier.notify_agent',
+        ) as notify:
+            self._call()
+
+        probe.assert_called_once_with(
+            'human-session', originating_agent_id='agent_a',
+        )
+        consume.assert_not_called()
+        notify.assert_not_called()
+
+    def test_no_pending_escalation_still_forwards_and_marks_skip(self):
+        """Plain delegation keeps auto-forwarding and tags the metadata."""
+        target_agent = _make_target_agent(agent_id='agent_b', name='Agent B')
+        with mock.patch(
+            'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+            return_value=self.human_meta,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.has_pending_user_escalation',
+            return_value=False,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.get_agent',
+            return_value=target_agent,
+        ), mock.patch(
+            'backend.agent_runtime.notifier.notify_agent',
+            return_value={'success': True, 'session_id': 'human-session'},
+        ) as notify:
+            self._call(answer='Report ready.')
+
+        notify.assert_called_once()
+        forwarded = notify.call_args.kwargs['metadata']
+        self.assertTrue(forwarded['agent_reply'])
+        self.assertTrue(forwarded['skip_escalation_consume'])
+        self.assertEqual(notify.call_args.kwargs['session_id'], 'human-session')
+
+    def test_missing_origin_session_uses_read_only_lookup(self):
+        """Without a metadata session id the target session is looked up, not created."""
+        meta = dict(self.human_meta)
+        meta.pop('session_id')
+        with mock.patch(
+            'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+            return_value=meta,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.get_session_id',
+            return_value='resolved-session',
+        ) as lookup, mock.patch(
+            'backend.tools.agent_messaging.db.has_pending_user_escalation',
+            return_value=True,
+        ) as probe, mock.patch(
+            'backend.agent_runtime.notifier.notify_agent',
+        ) as notify:
+            self._call()
+
+        lookup.assert_called_once_with('agent_a', 'user_123', 'channel-1')
+        probe.assert_called_once_with(
+            'resolved-session', originating_agent_id='agent_a',
+        )
+        notify.assert_not_called()
+
+    def test_inter_agent_chain_does_not_probe_escalations(self):
+        """Chained delegation has no human session, so nothing can be consumed."""
+        meta = dict(self.human_meta)
+        meta['report_to_id'] = '__agent__agent_x'
+        target_agent = _make_target_agent(agent_id='agent_b', name='Agent B')
+        with mock.patch(
+            'backend.tools.agent_messaging.db.get_latest_agent_request_metadata',
+            return_value=meta,
+        ), mock.patch(
+            'backend.tools.agent_messaging.db.has_pending_user_escalation',
+        ) as probe, mock.patch(
+            'backend.tools.agent_messaging.db.get_agent',
+            return_value=target_agent,
+        ), mock.patch(
+            'backend.agent_runtime.notifier.notify_agent',
+        ) as notify:
+            self._call()
+
+        probe.assert_not_called()
+        notify.assert_called_once()
 
 
 # -------------------------------------------------------

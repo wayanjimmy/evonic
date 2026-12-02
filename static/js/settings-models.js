@@ -7,6 +7,7 @@ window.settingsModels = {
     providers: [],
     searchQuery: "",
     statusFilter: "all",
+    usage: {},    // model id -> number of agents using it
     _pings: {},   // last ping result per model id, kept across re-renders
     _currentTestModelId: null,
     _fetchProviderId: null,
@@ -25,11 +26,19 @@ window.settingsModels = {
 
     async load() {
         try {
-            const [modelsData, providersData] = await Promise.all([
+            const [modelsData, providersData, agents] = await Promise.all([
                 ModelsCache.get(),
                 apiGet("/api/providers").then((d) => d.providers || []),
+                apiGet("/api/agents").then((d) => d.agents || []).catch(() => []),
             ]);
             this.models = modelsData;
+            // Usage = number of agents wired to a model (primary, fallback or vision)
+            this.usage = {};
+            for (const a of agents) {
+                for (const id of [a.model_id, a.fallback_model_id, a.vision_model_id]) {
+                    if (id) this.usage[id] = (this.usage[id] || 0) + 1;
+                }
+            }
             this.providers = providersData;
             this.render();
             this._populateProviderSelect();
@@ -41,6 +50,93 @@ window.settingsModels = {
     async reload() {
         ModelsCache.invalidate();
         await this.load();
+    },
+
+    // Footer tool on the left: "Config from file" when adding a model, "Export" when editing one
+    _showFromFile(adding) {
+        const fromFile = document.getElementById("model-from-file-btn");
+        const exportBtn = document.getElementById("model-export-btn");
+        if (fromFile) fromFile.style.display = adding ? "" : "none";
+        if (exportBtn) exportBtn.style.display = adding ? "none" : "";
+    },
+
+    // The model being edited and its provider as a JSON file; credentials are never part of it
+    exportModel() {
+        const id = document.getElementById("model-id").value;
+        if (id) window.location.href = "/api/models/export?id=" + encodeURIComponent(id);
+    },
+
+    // Pick a file exported by another instance: check it, show what will happen, then import
+    async importFile(input) {
+        const file = input.files && input.files[0];
+        input.value = "";   // so the same file can be picked again
+        if (!file) return;
+        const notify = (message, type) => { if (window.toast) toast.show(message, type); };
+
+        let data;
+        try {
+            data = JSON.parse(await file.text());
+        } catch (error) {
+            notify("That file is not valid JSON", "error");
+            return;
+        }
+        try {
+            const plan = await apiPost("/api/models/import", { data, dry_run: true });
+            if (!plan.success) {
+                notify("Import failed: " + (plan.error || "unknown error"), "error");
+                return;
+            }
+            const count = plan.models.create.length;
+            const ok = await showConfirm({
+                title: "Import models",
+                message: this._importSummary(plan),
+                confirmText: count ? `Import ${count} model${count !== 1 ? "s" : ""}` : "OK",
+                cancelText: count ? "Cancel" : "Close",
+                danger: false,
+            });
+            if (!ok || !count) return;
+
+            const result = await apiPost("/api/models/import", { data });
+            if (!result.success) {
+                notify("Import failed: " + (result.error || "unknown error"), "error");
+                return;
+            }
+            const made = result.models.create.length;
+            const failed = result.models.errors.length;
+            let message = `Imported ${made} model${made !== 1 ? "s" : ""}`;
+            if (result.needs_credentials.length) message += `. Add API keys for: ${result.needs_credentials.join(", ")}`;
+            if (failed) message += `. ${failed} could not be imported`;
+            notify(message, failed ? "error" : "success");
+            closeModal("model-modal");   // the file replaced filling in the form by hand
+            await this.reload();
+        } catch (error) {
+            notify("Import failed: " + error.message, "error");
+        }
+    },
+
+    _importSummary(plan) {
+        const lines = [];
+        const list = (items, label, max) => {
+            const shown = items.slice(0, max).map((x) => "• " + label(x));
+            if (items.length > max) shown.push(`… and ${items.length - max} more`);
+            return shown;
+        };
+        const create = plan.models.create;
+        if (create.length) {
+            lines.push(`Add ${create.length} model${create.length !== 1 ? "s" : ""}:`, ...list(create, (m) => m.name, 8));
+        } else {
+            lines.push("Nothing new to import.");
+        }
+        if (plan.providers.create.length) {
+            lines.push("", `New providers (created without an API key): ${plan.providers.create.join(", ")}`);
+        }
+        if (plan.models.skipped.length) {
+            lines.push("", `${plan.models.skipped.length} already here and left unchanged.`);
+        }
+        if (plan.models.errors.length) {
+            lines.push("", `${plan.models.errors.length} can't be imported:`, ...list(plan.models.errors, (e) => `${e.id}: ${e.error}`, 5));
+        }
+        return lines.join("\n");
     },
 
     _populateProviderSelect() {
@@ -89,7 +185,13 @@ window.settingsModels = {
             return;
         }
 
+        const usageOf = (pid) => groups[pid].reduce((n, m) => n + (this.usage[m.id] || 0), 0);
         const sortedProviders = Object.keys(groups).sort((a, b) => {
+            // Providers without models go last; the rest by most-used first
+            const ea = groups[a].length === 0, eb = groups[b].length === 0;
+            if (ea !== eb) return ea ? 1 : -1;
+            const ua = usageOf(a), ub = usageOf(b);
+            if (ua !== ub) return ub - ua;
             const na = (provMap[a]?.name || a).toLowerCase();
             const nb = (provMap[b]?.name || b).toLowerCase();
             return na.localeCompare(nb);
@@ -125,7 +227,8 @@ window.settingsModels = {
         return String(n);
     },
 
-    // Claude CLI models use an effort level (mirrors backend resolve_effort); others show their token budget.
+    // Claude CLI models use an effort level (mirrors backend resolve_effort); OpenAI-format models
+    // may declare reasoning_effort; everything else shows its token budget.
     _thinkLabel(model) {
         const budget = Number(model.thinking_budget) || 0;
         if (model.api_format === "claude_cli") {
@@ -133,17 +236,12 @@ window.settingsModels = {
                 : budget <= 24576 ? "high" : budget <= 65536 ? "xhigh" : "max";
             return "Thinking · " + lvl;
         }
+        if (model.reasoning_effort) return "Thinking · " + model.reasoning_effort;
         return budget > 0 ? "Thinking · " + this._fmtTokens(budget) : "Thinking";
     },
 
-    _decisionReady(model) {
-        const operations = (model.capabilities && model.capabilities.operations) || {};
-        const schemaVersions = (model.capabilities && model.capabilities.schema_versions) || [];
-        return Boolean(
-            operations.decision && operations.decision !== "unsupported" &&
-            operations.strict_output && operations.strict_output !== "unsupported" &&
-            Array.isArray(schemaVersions) && schemaVersions.includes("decision-schema/v1"),
-        );
+    _isDecision(model) {
+        return model.type === "decision";
     },
 
     _renderProvider(pid, prov, models) {
@@ -216,7 +314,7 @@ window.settingsModels = {
         const e = (v) => this._escapeHtml(v);
         const id = model.id;
         const name = model.name || model.model_name || id;
-        const ready = this._decisionReady(model);
+        const decision = this._isDecision(model);
         const ctx = this._fmtTokens(model.context_window);
         const shortcode = model.shortcode != null ? model.shortcode : "?";
 
@@ -224,31 +322,33 @@ window.settingsModels = {
         if (model.thinking) facts += `<span class="mcd-chip think">${I.brain}${e(this._thinkLabel(model))}</span>`;
         if (model.vision_supported) facts += `<span class="mcd-chip">${I.eye}Vision</span>`;
         if (ctx) facts += `<span class="mcd-chip">${ctx} context</span>`;
-        if (ready) facts += `<span class="mcd-chip ready">${I.check}Decision ready</span>`;
+        if (decision) facts += `<span class="mcd-chip ready">${I.check}Decision</span>`;
 
         const state = model.enabled
             ? (model.is_default ? "Default · enabled" : "Enabled")
             : "Off";
-        const search = [name, model.model_name, prov && prov.name].join(" ").toLowerCase();
+        const search = [name, model.model_name, id, prov && prov.name].join(" ").toLowerCase();
 
         return `
-        <article class="mcd-card${model.is_default ? " is-default" : ""}${model.enabled ? "" : " is-off"}" data-on="${model.enabled ? 1 : 0}" data-think="${model.thinking ? 1 : 0}" data-search="${e(search)}">
+        <article class="mcd-card${model.is_default ? " is-default" : ""}${model.enabled ? "" : " is-off"}" tabindex="0" aria-label="Edit ${e(name)}" onclick="settingsModels.onCardClick(event, '${id}')" onkeydown="settingsModels.onCardKey(event, '${id}')" data-on="${model.enabled ? 1 : 0}" data-think="${model.thinking ? 1 : 0}" data-search="${e(search)}">
             <div class="mcd-head">
                 <span class="mcd-logo">${this._logo(model, 26)}${model.is_default ? `<span class="mcd-star" title="Default model">${I.star}</span>` : ""}</span>
                 <div class="mcd-title">
                     <div class="mcd-name" title="${e(name)}">${e(name)}</div>
                     <div class="mcd-id"><span title="${e(model.model_name)}">${e(model.model_name)}</span>
                         <button type="button" class="mcd-copy" aria-label="Copy model id" data-id="${e(model.model_name)}" onclick="settingsModels.copyId(this)">${I.copy}</button></div>
+                    ${id && id !== (model.model_name || "") ? `<div class="mcd-regid"><span title="Registry ID — the primary key in the model registry. Fixed at creation, so it can differ from the model name.">${e(id)}</span>
+                        <button type="button" class="mcd-copy" aria-label="Copy registry id" data-id="${e(id)}" onclick="settingsModels.copyId(this)">${I.copy}</button></div>` : ""}
                 </div>
                 <div class="mcd-acts">
-                    <button type="button" class="mcd-ib mcd-test" aria-label="Ping ${e(name)}" title="Ping: send a short prompt to check this model answers" onclick="settingsModels.pingModel('${id}', this)">${I.bolt}</button>
+                    ${decision ? `<button type="button" class="mcd-ib mcd-test" aria-label="Test ${e(name)}" title="Test the connection source of this decision model" onclick="settingsModels.testDecision('${id}', this)">${I.bolt}</button>` : `<button type="button" class="mcd-ib mcd-test" aria-label="Ping ${e(name)}" title="Ping: send a short prompt to check this model answers" onclick="settingsModels.pingModel('${id}', this)">${I.bolt}</button>`}
                     <div class="mcd-menuwrap">
                         <button type="button" class="mcd-ib" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" onclick="settingsModels.toggleMenu(event, this)">${I.dots}</button>
                         <div class="mcd-menu" role="menu">
-                            ${model.is_default ? "" : `<button role="menuitem" type="button" onclick="settingsModels.setDefault('${id}')">${I.star}Set as default</button>`}
+                            ${model.is_default || decision ? "" : `<button role="menuitem" type="button" onclick="settingsModels.setDefault('${id}')">${I.star}Set as default</button>`}
                             <button role="menuitem" type="button" onclick="settingsModels.edit('${id}')">${I.edit}Edit</button>
                             <button role="menuitem" type="button" onclick="settingsModels.clone('${id}')">${I.copy}Clone</button>
-                            ${ready ? `<button role="menuitem" type="button" onclick="decisionModels.openPlayground({model: '${id}'})">${I.play}Open playground</button>` : ""}
+                            ${decision ? `<button role="menuitem" type="button" onclick="decisionModels.openPlayground({model: '${id}'})">${I.play}Open playground</button>` : ""}
                             <hr><button role="menuitem" type="button" class="danger" onclick="settingsModels.remove('${id}')">${I.trash}Delete</button>
                         </div>
                     </div>
@@ -263,13 +363,25 @@ window.settingsModels = {
         </article>`;
     },
 
+    // A click anywhere on the card edits the model; its own controls keep their actions.
+    onCardClick(event, modelId) {
+        if (event.target.closest("button, a, input, .mcd-menu")) return;
+        this.edit(modelId);
+    },
+
+    onCardKey(event, modelId) {
+        if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+        event.preventDefault();
+        this.edit(modelId);
+    },
+
     // ---- ping: one short prompt through the model itself ----
     _pingHtml(r) {
         if (!r) return "";
         if (r.busy) return '<span class="mcd-pingres busy">Pinging…</span>';
         const e = (v) => this._escapeHtml(v);
         if (r.success) {
-            const tip = r.reply ? `Replied: ${r.reply}` : "Model answered";
+            const tip = r.reply ? `Replied: ${r.reply}` : (r.note || "Model answered");
             return `<span class="mcd-pingres ok" title="${e(tip)}">${this._ICON.check}Reachable · ${r.latency_ms} ms</span>`;
         }
         const msg = String(r.error || "No answer");
@@ -294,6 +406,58 @@ window.settingsModels = {
             btn.classList.remove("is-busy");
             btn.disabled = false;
         }
+    },
+
+    // Decision models answer structured profiles only: probe the model itself so the
+    // request exercises its real wire contract instead of a discovery route it lacks.
+    async testDecision(modelId, btn) {
+        const model = this.models.find((m) => m.id === modelId);
+        if (!model || btn.classList.contains("is-busy")) return;
+        btn.classList.add("is-busy");
+        btn.disabled = true;
+        try {
+            const result = await apiPost(
+                "/api/models/" + encodeURIComponent(modelId) + "/test",
+                {},
+            );
+            if (result.success) {
+                if (result.probe) console.debug("[decision-probe]", result.probe);
+                if (window.toast) toast.success(this._probeToastMessage(result, "Connection successful"), 4000);
+            } else {
+                if (window.toast) toast.error("Failed: " + (result.error || "Unknown error"), 6000);
+            }
+        } catch (error) {
+            if (window.toast) toast.error("Connection error: " + error.message, 5000);
+        } finally {
+            btn.classList.remove("is-busy");
+            btn.disabled = false;
+        }
+    },
+
+    // Toast copy stays user-facing: no endpoint URL, contract, or probe field values.
+    // Full probe detail is rendered inside the connection-test modal via _renderProbe().
+    _probeToastMessage(result, fallback) {
+        const probe = (result && result.probe) || null;
+        const rawLatency =
+            probe && probe.latency_ms != null
+                ? probe.latency_ms
+                : result && result.latency_ms != null
+                  ? result.latency_ms
+                  : null;
+        const latency = rawLatency != null && isFinite(Number(rawLatency)) ? Math.round(Number(rawLatency)) : null;
+        const base = (fallback || "Connection successful").trim();
+        return latency != null ? base + " \u00b7 " + latency + " ms" : base;
+    },
+
+    testDecisionForm(btn) {
+        const provider = document.getElementById("model-provider").value;
+        if (!provider) {
+            if (window.toast) toast.error("Select a provider first", 3000);
+            return;
+        }
+        btn.disabled = true;
+        this.testProvider(provider, document.getElementById("model-base-url").value.trim())
+            .finally(() => { btn.disabled = false; });
     },
 
     // ---- popup menus / small helpers ----
@@ -365,6 +529,7 @@ window.settingsModels = {
             ollama: "ollama.chat.v1",
             anthropic: "anthropic.messages.v1",
             codex: "codex.responses.v1",
+            systemone: "systemone.questions.v1",
         }[format] || "openai.chat_completions.v1";
     },
 
@@ -457,17 +622,18 @@ window.settingsModels = {
         }
     },
 
-    async testProvider(providerId) {
+    async testProvider(providerId, baseUrl) {
         if (window.toast) toast.show("Testing provider connection…", "info", 2000);
         try {
             const result = await apiPost(
                 "/api/providers/" + encodeURIComponent(providerId) + "/test",
-                {},
+                baseUrl ? { base_url: baseUrl } : {},
             );
             if (result.success) {
-                if (window.toast) toast.success(result.message || "Connected!", 3000);
+                if (result.probe) console.debug("[provider-probe]", result.probe);
+                if (window.toast) toast.success(this._probeToastMessage(result, "Connection successful"), 4000);
             } else {
-                if (window.toast) toast.error("Failed: " + (result.error || "Unknown error"), 5000);
+                if (window.toast) toast.error("Failed: " + (result.error || "Unknown error"), 6000);
             }
         } catch (error) {
             if (window.toast) toast.error("Connection error: " + error.message, 5000);
@@ -559,12 +725,25 @@ window.settingsModels = {
 
     /* ---- Model CRUD ---- */
 
+    // The registry id is generated once at creation and never changes, so it is shown read-only:
+    // a renamed model keeps the id it was born with (see generate_model_id in models/mixins/models.py).
+    _setRegistryId(value) {
+        const group = document.getElementById("model-registry-id-group");
+        const input = document.getElementById("model-registry-id");
+        if (!group || !input) return;
+        input.value = value || "";
+        group.classList.toggle("hidden", !value);
+    },
+
     showAddModelModal() {
         document.getElementById("modal-title").textContent = "Add Model";
+        this._showFromFile(true);
         document.getElementById("model-form").reset();
         document.getElementById("model-id").value = "";
-        document.getElementById("model-decision-schemas").value = "decision-schema/v1";
+        document.getElementById("model-reasoning-effort").value = "";
+        this._setRegistryId("");
         this._populateProviderSelect();
+        this.toggleFields();
         openModal("model-modal");
     },
 
@@ -573,12 +752,17 @@ window.settingsModels = {
         if (!prov) return;
 
         document.getElementById("modal-title").textContent = "Add Model — " + (prov.name || providerId);
+        this._showFromFile(true);
         document.getElementById("model-form").reset();
         document.getElementById("model-id").value = "";
-        document.getElementById("model-decision-schemas").value = "decision-schema/v1";
+        document.getElementById("model-reasoning-effort").value = "";
+        this._setRegistryId("");
         this._populateProviderSelect();
         document.getElementById("model-provider").value = providerId;
-        document.getElementById("model-type").value = prov.type || "remote";
+        this._showInheritedEndpoint(providerId);
+        // SystemOne only serves structured decisions.
+        document.getElementById("model-type").value =
+            prov.adapter_key === "systemone.questions.v1" ? "decision" : "llm";
         this.toggleFields();
         openModal("model-modal");
     },
@@ -588,12 +772,15 @@ window.settingsModels = {
         if (!model) return;
 
         document.getElementById("modal-title").textContent = "Edit Model";
+        this._showFromFile(false);
         document.getElementById("model-id").value = model.id;
+        this._setRegistryId(model.id);
         document.getElementById("model-name").value = model.name || "";
-        document.getElementById("model-type").value = model.type || "remote";
+        document.getElementById("model-type").value = this._isDecision(model) ? "decision" : "llm";
         this._populateProviderSelect();
         document.getElementById("model-provider").value = model.provider || "";
-        document.getElementById("model-base-url").value = model.legacy_override_provenance ? "Legacy override retained (read-only)" : "Inherited from provider";
+        document.getElementById("model-base-url").value = model.base_url || "";
+        this._showInheritedEndpoint(model.provider);
         document.getElementById("model-name-param").value = model.model_name || "";
         document.getElementById("model-max-tokens").value = model.max_tokens || 32768;
         document.getElementById("model-context-window").value = model.context_window || 0;
@@ -605,48 +792,46 @@ window.settingsModels = {
         document.getElementById("model-thinking").checked = !!model.thinking;
         document.getElementById("model-thinking-budget").value =
             model.thinking_budget || 0;
+        document.getElementById("model-reasoning-effort").value =
+            model.reasoning_effort || "";
         document.getElementById("model-enabled").checked = !!model.enabled;
         document.getElementById("model-is-default").checked = !!model.is_default;
         document.getElementById("model-vision-supported").checked =
             !!model.vision_supported;
-        const operations = (model.capabilities && model.capabilities.operations) || {};
-        const decisionEnabled = operations.decision && operations.decision !== "unsupported";
-        document.getElementById("model-decision-enabled").checked = !!decisionEnabled;
-        document.getElementById("model-decision-schemas").value = Array.isArray(model.capabilities?.schema_versions) && model.capabilities.schema_versions.length
-            ? model.capabilities.schema_versions.join(", ") : "decision-schema/v1";
-
         this.toggleFields();
         openModal("model-modal");
     },
 
+    /* Empty "Connection source" inherits the provider, so show what it would inherit. */
+    _showInheritedEndpoint(providerId) {
+        const prov = this.providers.find((p) => p.id === providerId);
+        const endpoint = prov ? prov.endpoint || prov.base_url || "" : "";
+        document.getElementById("model-base-url").placeholder = endpoint
+            ? "Inherited from provider: " + endpoint
+            : "Inherited from provider";
+    },
+
     toggleFields() {
-        // Locality is display metadata only. Provider endpoint/adapter/auth own
-        // all connection behavior, so this method intentionally has no routing effects.
+        // Decision models have no chat settings (tokens, sampling, thinking, vision, default).
+        const decision = document.getElementById("model-type").value === "decision";
+        document.querySelectorAll("#model-form [data-llm-only]").forEach((el) => {
+            el.classList.toggle("hidden", decision);
+        });
+        document.querySelectorAll("#model-form [data-decision-only]").forEach((el) => {
+            el.classList.toggle("hidden", !decision);
+        });
     },
 
     async save(event) {
         event.preventDefault();
 
         const modelId = document.getElementById("model-id").value;
-        const existingModel = this.models.find((model) => model.id === modelId);
-        const decisionEnabled = document.getElementById("model-decision-enabled").checked;
-        const schemaVersions = document.getElementById("model-decision-schemas").value
-            .split(",").map((value) => value.trim()).filter(Boolean);
-        const capabilities = {
-            version: "model-capabilities/v1",
-            operations: {
-                chat: "advertised",
-                ...(document.getElementById("model-vision-supported").checked ? { vision: "advertised" } : {}),
-                ...(decisionEnabled ? { decision: "advertised", strict_output: "advertised" } : {}),
-            },
-            schema_versions: decisionEnabled ? schemaVersions : [],
-            confidence: "unsupported",
-            data_egress: ["public"],
-        };
+        // Capabilities are derived server-side from the model type.
         const modelData = {
             name: document.getElementById("model-name").value,
             type: document.getElementById("model-type").value,
             provider: document.getElementById("model-provider").value,
+            base_url: document.getElementById("model-base-url").value.trim(),
             model_name: document.getElementById("model-name-param").value,
             max_tokens:
                 parseInt(document.getElementById("model-max-tokens").value) || 32768,
@@ -662,12 +847,13 @@ window.settingsModels = {
             thinking: document.getElementById("model-thinking").checked ? 1 : 0,
             thinking_budget:
                 parseInt(document.getElementById("model-thinking-budget").value) || 0,
+            reasoning_effort:
+                document.getElementById("model-reasoning-effort").value || null,
             enabled: document.getElementById("model-enabled").checked ? 1 : 0,
             is_default: document.getElementById("model-is-default").checked ? 1 : 0,
             vision_supported: document.getElementById("model-vision-supported").checked
                 ? 1
                 : 0,
-            capabilities,
         };
 
         try {
@@ -756,6 +942,40 @@ window.settingsModels = {
 
     /* ---- Connection test ---- */
 
+    _renderProbe(probe) {
+        const answers = Array.isArray(probe.answers) ? probe.answers : [];
+        let html =
+            '<div class="mt-2 text-green-700 dark:text-green-400 text-sm">' +
+            "<strong>Contract:</strong> " +
+            this._escapeHtml(probe.contract || "decision") +
+            " \u00b7 <strong>Model:</strong> " +
+            this._escapeHtml(probe.model || "-") +
+            " \u00b7 <strong>Latency:</strong> " +
+            (probe.latency_ms != null ? Number(probe.latency_ms) + " ms" : "-") +
+            "</div>";
+        if (answers.length > 0) {
+            html +=
+                '<ul class="mt-2 text-green-700 dark:text-green-400 text-sm list-disc pl-5">';
+            answers.forEach((answer) => {
+                const value =
+                    answer.value === true ? "yes" : answer.value === false ? "no" : answer.value;
+                const confidence =
+                    answer.confidence != null
+                        ? " \u2014 confidence " + Number(answer.confidence).toFixed(3)
+                        : "";
+                html +=
+                    "<li><code>" +
+                    this._escapeHtml(String(answer.field)) +
+                    "</code> = " +
+                    this._escapeHtml(String(value)) +
+                    this._escapeHtml(confidence) +
+                    "</li>";
+            });
+            html += "</ul>";
+        }
+        return html;
+    },
+
     _parseTestError(rawError) {
         if (!rawError) return { message: "Unknown error", detail: "" };
         const jsonMatch = rawError.match(
@@ -838,13 +1058,17 @@ window.settingsModels = {
                 }
                 title.textContent = "Connection Successful";
                 title.className = "m-0 text-green-700 dark:text-green-400";
+                const probe = result.probe;
                 testStatus.innerHTML =
                     '<div class="p-4 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-700 rounded-lg">' +
                     '<div class="flex items-center gap-2 mb-3">' +
                     '<svg class="w-6 h-6 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>' +
-                    '<span class="text-green-800 dark:text-green-300 font-semibold text-base">Model is reachable</span></div>' +
+                    '<span class="text-green-800 dark:text-green-300 font-semibold text-base">' +
+                    (probe ? "Decision model answered" : "Model is reachable") +
+                    "</span></div>" +
                     '<div class="text-green-700 dark:text-green-400 text-sm"><strong>Endpoint:</strong> ' +
                     this._escapeHtml(result.message) + "</div>" +
+                    (probe ? this._renderProbe(probe) : "") +
                     '<div class="text-green-600 dark:text-green-500 text-sm mt-1"><strong>Available models:</strong> ' +
                     result.available_models + "</div></div>";
             } else {

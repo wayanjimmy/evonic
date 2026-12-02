@@ -9,7 +9,7 @@
                 Manage providers and their LLM models.
             </p>
         </div>
-        <div class="flex gap-2 flex-shrink-0">
+        <div class="flex gap-2 flex-shrink-0" style="flex-wrap:wrap;justify-content:flex-end;">
             <button onclick="settingsModels.showAddProviderModal()" class="btn-primary" style="background:var(--st-bg-2);color:var(--text-primary);border:1px solid var(--st-border);">
                 <i data-lucide="server"></i>Add Provider
             </button>
@@ -150,6 +150,7 @@
                     <option value="anthropic">Anthropic (API key)</option>
                     <option value="claude_cli">Claude Code (CLI)</option>
                     <option value="codex">Codex (OAuth)</option>
+                    <option value="systemone">SystemOne (decision models)</option>
                 </select>
             </div>
         </form>
@@ -261,16 +262,21 @@
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-type"
-                    >Locality (descriptive only) *</label
+                    >Type *</label
                 >
                 <select
                     id="model-type"
+                    aria-describedby="model-type-help"
                     class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 dark:bg-gray-700 dark:text-gray-100"
                     onchange="settingsModels.toggleFields()"
                 >
-                    <option value="remote">Remote</option>
-                    <option value="local">Local</option>
+                    <option value="llm">LLM</option>
+                    <option value="decision">Decision</option>
                 </select>
+                <p id="model-type-help" class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    LLM models chat and run agents. Decision models only answer
+                    structured Decision Profiles (e.g. DMSS command safety).
+                </p>
             </div>
 
             <div class="mb-4">
@@ -296,18 +302,51 @@
                 <input
                     type="text"
                     id="model-base-url"
-                    readonly
-                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-gray-50 dark:bg-gray-700 dark:text-gray-300"
-                    value="Inherited from provider"
+                    placeholder="Inherited from provider"
+                    autocomplete="off"
+                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 dark:bg-gray-700 dark:text-gray-100"
                 />
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    Optional override for this model. Leave empty to use the
+                    provider's connection source.
+                </p>
+                <button
+                    type="button"
+                    data-decision-only
+                    onclick="settingsModels.testDecisionForm(this)"
+                    class="hidden mt-2 px-3 py-1.5 text-sm border border-gray-200 dark:border-gray-600 rounded-lg text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
+                >
+                    Test connection
+                </button>
             </div>
 
+
+            <div class="mb-4 hidden" id="model-registry-id-group">
+                <label
+                    class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+                    for="model-registry-id"
+                    >Registry ID</label
+                >
+                <input
+                    type="text"
+                    id="model-registry-id"
+                    readonly
+                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm font-mono bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 focus:outline-none"
+                />
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    Primary key in the model registry. It is generated once as
+                    <span class="font-mono">provider/model_name</span> when the
+                    model is created and never changes, so a renamed model keeps
+                    its original id. Decision profiles, DMSS settings and
+                    Decision Activity entries refer to models by this id.
+                </p>
+            </div>
 
             <div class="mb-4">
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-name-param"
-                    >Model ID *</label
+                    >Upstream Model ID *</label
                 >
                 <input
                     type="text"
@@ -320,7 +359,9 @@
                     id="model-id-hint"
                     class="text-xs text-gray-400 dark:text-gray-500 mt-1"
                 >
-                    The exact ID format depends on the provider. Browse the
+                    The identifier sent to the provider (the model's
+                    <span class="font-mono">model_name</span>), not the registry
+                    id. The exact format depends on the provider. Browse the
                     catalog at
                     <a
                         href="https://models.dev/"
@@ -332,7 +373,7 @@
                 </p>
             </div>
 
-            <div class="mb-4">
+            <div class="mb-4" data-llm-only>
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-max-tokens"
@@ -347,7 +388,7 @@
                 />
             </div>
 
-            <div class="mb-4">
+            <div class="mb-4" data-llm-only>
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-context-window"
@@ -400,7 +441,7 @@
                 </p>
             </div>
 
-            <div class="mb-4">
+            <div class="mb-4" data-llm-only>
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-temperature"
@@ -420,7 +461,7 @@
                 </p>
             </div>
 
-            <div class="mb-4">
+            <div class="mb-4" data-llm-only>
                 <label
                     class="inline-flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300"
                 >
@@ -434,7 +475,7 @@
                 </label>
             </div>
 
-            <div class="mb-4" id="thinking-budget-group">
+            <div class="mb-4" id="thinking-budget-group" data-llm-only>
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-thinking-budget"
@@ -447,6 +488,29 @@
                     value="0"
                     min="0"
                 />
+            </div>
+
+            <div class="mb-4" data-llm-only>
+                <label
+                    class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+                    for="model-reasoning-effort"
+                    >Reasoning Effort</label
+                >
+                <select
+                    id="model-reasoning-effort"
+                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 dark:bg-gray-700 dark:text-gray-100"
+                >
+                    <option value="">Provider default</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="max">max</option>
+                </select>
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    Sent as <code>reasoning_effort</code> to OpenAI-compatible
+                    providers (e.g. DeepSeek: low / high / max). Leave on
+                    &ldquo;Provider default&rdquo; to omit it.
+                </p>
             </div>
 
             <div class="mb-4">
@@ -463,7 +527,7 @@
                 </label>
             </div>
 
-            <div class="mb-4">
+            <div class="mb-4" data-llm-only>
                 <label
                     class="inline-flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300"
                 >
@@ -476,7 +540,7 @@
                 </label>
             </div>
 
-            <div class="mb-4">
+            <div class="mb-4" data-llm-only>
                 <label
                     class="inline-flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300"
                 >
@@ -489,24 +553,35 @@
                 </label>
             </div>
 
-            <fieldset class="mb-4 rounded-lg border border-indigo-200 dark:border-indigo-800 p-4">
-                <legend class="px-1 text-sm font-semibold text-indigo-800 dark:text-indigo-200">Decision Models capability</legend>
-                <label class="inline-flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
-                    <input type="checkbox" id="model-decision-enabled" class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500" />
-                    Compatible with structured Decision Profiles
-                </label>
-                <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">Only enabled compatible models can be selected as a profile's primary or fallback model.</p>
-                <div class="mt-3">
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="model-decision-schemas">Supported schema versions</label>
-                    <input type="text" id="model-decision-schemas" value="decision-schema/v1" aria-describedby="model-decision-schemas-help" class="w-full border rounded-lg px-3 py-2 text-sm dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100" />
-                    <p id="model-decision-schemas-help" class="text-xs text-gray-500 dark:text-gray-400 mt-1">Comma-separated. Include <code>decision-schema/v1</code> to use the current profile schema.</p>
-                </div>
-            </fieldset>
 
         </form>
         <div
             class="flex justify-end gap-2 px-6 pb-5 pt-4 border-t border-gray-100 dark:border-gray-700 flex-shrink-0"
+            style="flex-wrap: wrap;"
         >
+            <!-- Add mode only: bring in models from a file exported by another instance -->
+            <button
+                type="button"
+                id="model-from-file-btn"
+                onclick="document.getElementById('model-import-file').click()"
+                title="Add models from a JSON file exported by another Evonic instance (no API keys inside)"
+                class="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-200 bg-gray-100 dark:bg-gray-600 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-500 transition inline-flex items-center gap-2"
+                style="margin-right: auto;"
+            >
+                <i data-lucide="upload" style="width:1rem;height:1rem;"></i>Config from file
+            </button>
+            <!-- Edit mode only: download this model (and its provider) as a JSON file another instance can import -->
+            <button
+                type="button"
+                id="model-export-btn"
+                onclick="settingsModels.exportModel()"
+                title="Download this model and its provider as a JSON file (no API keys inside)"
+                class="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-200 bg-gray-100 dark:bg-gray-600 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-500 transition inline-flex items-center gap-2"
+                style="margin-right: auto; display: none;"
+            >
+                <i data-lucide="download" style="width:1rem;height:1rem;"></i>Export
+            </button>
+            <input type="file" id="model-import-file" accept="application/json,.json" class="hidden" onchange="settingsModels.importFile(this)" />
             <button
                 type="button"
                 onclick="closeModal('model-modal')"

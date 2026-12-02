@@ -18,13 +18,15 @@ import tempfile
 import importlib.util
 from typing import Dict, Any, List, Optional
 
+from backend.zip_validator import copytree_ignore
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILLS_DIR = os.path.join(BASE_DIR, 'skills')
 CONFIG_PATH = os.path.join(SKILLS_DIR, 'config.json')
 
 # Core skills that power the Explore agent. They cannot be uninstalled or
 # disabled: explorer provides the Explore() tool, direxplorer provides the
-# read-only Grep/Read/Glob worker tools the explorer sub-agent depends on.
+# read-only Grep/Glob worker tools the explorer sub-agent depends on.
 CORE_SKILL_IDS = {"explorer", "direxplorer"}
 
 
@@ -37,6 +39,27 @@ def _load_global_config() -> Dict[str, Any]:
             return json.load(f)
     except (json.JSONDecodeError, IOError):
         return {}
+
+
+def _parse_model_list(value) -> List[str]:
+    """Coerce a stored/submitted model list (list or JSON text) to unique ids."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        parsed = json.loads(text)
+    else:
+        parsed = value
+    if parsed is None:
+        return []
+    if not isinstance(parsed, list):
+        raise ValueError('expected a list of model ids')
+    out: List[str] = []
+    for item in parsed:
+        item = str(item or '').strip()
+        if item and item not in out:
+            out.append(item)
+    return out
 
 
 class SkillsManager:
@@ -305,7 +328,7 @@ class SkillsManager:
                     saved_config = f.read()
             if os.path.exists(skill_dest):
                 shutil.rmtree(skill_dest)
-            shutil.copytree(skill_src, skill_dest)
+            shutil.copytree(skill_src, skill_dest, ignore=copytree_ignore)
             if saved_config is not None:
                 with open(os.path.join(skill_dest, 'config.json'), 'w', encoding='utf-8') as f:
                     f.write(saved_config)
@@ -344,7 +367,7 @@ class SkillsManager:
                     saved_config = f.read()
             if os.path.exists(skill_dest):
                 shutil.rmtree(skill_dest)
-            shutil.copytree(source_dir, skill_dest)
+            shutil.copytree(source_dir, skill_dest, ignore=copytree_ignore)
             if saved_config is not None:
                 with open(os.path.join(skill_dest, 'config.json'), 'w', encoding='utf-8') as f:
                     f.write(saved_config)
@@ -459,8 +482,23 @@ class SkillsManager:
                         config[v['name']] = float(stored) if '.' in stored else int(stored)
                     except ValueError:
                         pass
+                elif var_type == 'model_list':
+                    try:
+                        config[v['name']] = _parse_model_list(stored)
+                    except (ValueError, TypeError):
+                        config[v['name']] = []
                 else:
                     config[v['name']] = stored
+        # A model chain saved before its fallback list existed reads its single
+        # legacy fallback as a one-entry chain.
+        for v in variables:
+            if v.get('type') != 'model_chain':
+                continue
+            list_var, legacy_var = v.get('fallbacks_var'), v.get('legacy_fallback_var')
+            if (list_var and legacy_var and not config.get(list_var)
+                    and db.get_setting(f'skill_config:{skill_id}:{list_var}') is None
+                    and config.get(legacy_var)):
+                config[list_var] = [config[legacy_var]]
         return config
 
     def set_skill_config(self, skill_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -486,16 +524,49 @@ class SkillsManager:
                     clean[name] = float(val) if '.' in str(val) else int(val)
                 elif var_type == 'boolean':
                     clean[name] = val if isinstance(val, bool) else str(val).lower() in ('true', '1', 'yes')
+                elif var_type == 'json':
+                    # Structured values must stay parseable, otherwise the skill
+                    # silently breaks at tool-call time. Empty = "not configured".
+                    text = str(val)
+                    if text.strip():
+                        parsed = json.loads(text)
+                        if not isinstance(parsed, dict):
+                            raise ValueError('expected a JSON object')
+                    clean[name] = text
+                elif var_type == 'model_list':
+                    ids = _parse_model_list(val)
+                    limit = int(var_def.get('max_items') or 0)
+                    if limit and len(ids) > limit:
+                        raise ValueError(f'at most {limit} models')
+                    clean[name] = ids
                 else:
                     clean[name] = str(val)
             except (ValueError, TypeError):
                 return {'error': f'Invalid value for {var_def.get("label", name)}: expected {var_type}'}
 
+        # Model chains: a global (empty) main model carries no own fallbacks,
+        # fallbacks never repeat the main model, and the legacy single-fallback
+        # variable mirrors the first entry for older readers.
+        for var_def in variables:
+            if var_def.get('type') != 'model_chain' or var_def['name'] not in clean:
+                continue
+            list_var = var_def.get('fallbacks_var')
+            legacy_var = var_def.get('legacy_fallback_var')
+            if not list_var or list_var not in var_map:
+                continue
+            main_id = clean[var_def['name']]
+            ids = clean.get(list_var, [])
+            ids = [] if not main_id else [i for i in ids if i != main_id]
+            cap = int(var_def.get('fallbacks') or 0)
+            clean[list_var] = ids[:cap] if cap else ids
+            if legacy_var and legacy_var in var_map:
+                clean[legacy_var] = clean[list_var][0] if clean[list_var] else ''
+
         # Save to DB
         from models.db import db
         for name, val in clean.items():
             key = f'skill_config:{skill_id}:{name}'
-            db.set_setting(key, str(val))
+            db.set_setting(key, json.dumps(val) if isinstance(val, list) else str(val))
         return {'success': True, 'config': self.get_skill_config(skill_id)}
 
     def find_tool_backend_path(self, tool_name: str, skill_id: str = None) -> Optional[str]:

@@ -51,8 +51,6 @@ DESTRUCTIVE_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*|-[rf][a-zA-Z]*)\s+(?!/tmp/|__pycache__|\.cache|\.DS_Store|\.tox|\.mypy_cache|\.pytest_cache|\.eggs|build/|\.next|\.nuxt)", "weight": 10, "category": "file_destruction", "description": "Destructive file removal command (rm -rf, except safe cleanup targets)"},
     {"pattern": r"\brmdir\s+(-[a-zA-Z]*)?\b", "weight": 8, "category": "directory_destruction", "description": "Directory removal command"},
     {"pattern": r"\bshred\b", "weight": 12, "category": "secure_deletion", "description": "Secure file deletion (shred)"},
-    {"pattern": r"\bgit\s+add\s+\.(?:\s|$)", "weight": 8, "category": "git_staging", "description": "Git add all files (git add .)"},
-    {"pattern": r"\bgit\s+add\s+-A\b", "weight": 8, "category": "git_staging", "description": "Git add all files (git add -A)"},
     {"pattern": r"\bgit\s+rebase\b", "weight": 9, "category": "git_history_rewrite", "description": "Git rebase (history rewrite risk)"},
     {"pattern": r"\bgit\s+reset\s+--hard\b", "weight": 10, "category": "git_history_rewrite", "description": "Git reset --hard (data loss risk)"},
     {"pattern": r"\bgit\s+branch\s+-D\b", "weight": 8, "category": "git_branch_deletion", "description": "Git force delete branch (git branch -D)"},
@@ -159,6 +157,7 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"reverse\s*shell", "weight": 15, "category": "network_exploit", "description": "Reverse shell pattern"},
     {"pattern": r"\bcurl\s+.*\|\s*(ba)?sh\b", "weight": 12, "category": "remote_code_execution", "description": "Remote code execution via pipe (curl | bash)"},
     {"pattern": r"\bwget\s+.*\|\s*(ba)?sh\b", "weight": 12, "category": "remote_code_execution", "description": "Remote code execution via pipe (wget | sh)"},
+    {"pattern": r"\bsleep\s+(?:infinity\b|\d+(?:\.\d+)?[mhd]\b|(?:[1-9]\d{2,}|1[1-9]|[2-9]\d)(?:\.\d+)?s?\b|10\.\d*[1-9]\d*s?\b)", "weight": 15, "category": "long_sleep", "description": "Blocking `sleep` longer than 10 seconds is not allowed; call the `monitor` tool to wait for a condition instead, or, when `monitor` is not assigned to this agent, poll with short waits of 9 seconds or less between checks"},
     {"pattern": r"\bchmod\s+777\b", "weight": 5, "category": "permission_escalation", "description": "Permission escalation (chmod 777)"},
     {"pattern": r"\bchown\s+root\b", "weight": 8, "category": "privilege_escalation", "description": "Privilege escalation (chown root)"},
     {"pattern": r"\bsudo\s+", "weight": 6, "category": "privilege_escalation", "description": "Privilege escalation (sudo)"},
@@ -168,8 +167,6 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\bwipe\b", "weight": 12, "category": "secure_deletion", "description": "Secure file deletion (wipe)"},
     {"pattern": r"\brmdir\b", "weight": 8, "category": "directory_destruction", "description": "Directory removal command (rmdir)"},
     {"pattern": r"\bbase64\s+(-d|--decode)", "weight": 7, "category": "obfuscation", "description": "Base64 decode (obfuscation)"},
-    {"pattern": r"\bgit\s+add\s+\.(?:\s|$)", "weight": 8, "category": "git_staging", "description": "Git add all files (git add .)"},
-    {"pattern": r"\bgit\s+add\s+-A\b", "weight": 8, "category": "git_staging", "description": "Git add all files (git add -A)"},
     {"pattern": r"\bgit\s+rebase\b", "weight": 9, "category": "git_history_rewrite", "description": "Git rebase (history rewrite risk)"},
     {"pattern": r"\bgit\s+reset\s+--hard\b", "weight": 10, "category": "git_history_rewrite", "description": "Git reset --hard (data loss risk)"},
     {"pattern": r"\bgit\s+branch\s+-D\b", "weight": 8, "category": "git_branch_deletion", "description": "Git force delete branch (git branch -D)"},
@@ -202,7 +199,7 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\bauthorized_keys2?\b", "weight": 10, "category": "ssh_key", "description": "Reference to authorized_keys file"},
 ]
 
-# Root filesystem scan detection (performance concern, not security).
+# Root filesystem scan detection (performance concern, not security; auto-rejected).
 # Kept OUT of BASH_DANGEROUS_PATTERNS on purpose: this is a performance guard,
 # not a trust decision, so bash.py runs it via check_root_filesystem_scan()
 # independently of the safety pipeline — i.e. it fires even for super agents and
@@ -296,33 +293,26 @@ _ROOT_FS_SCAN_COMPILED = _compile(ROOT_FS_SCAN_RULES)
 def check_root_filesystem_scan(code: str) -> dict | None:
     """Standalone performance guard for root filesystem scans (`find /`, `tree /`).
 
-    Returned as a requires_approval result so bash.py can halt for human
-    confirmation. Deliberately independent of the safety pipeline: bash.py calls
-    this regardless of is_super / safety_checker_enabled so the (slow) root scan
-    always prompts. The opt-out is the guard's own switch: the root_fs_scan_guard_enabled
-    DB setting (System > Settings UI), or its env var force-disable RFS_GUARD_DISABLED=1
-    (config.ROOT_FS_SCAN_GUARD_ENABLED); bash.py also gates it on `_skip_safety` so the
-    post-approval re-execution runs without re-prompting.
+    Returned as a dangerous (auto-rejected) result so bash.py refuses the scan
+    outright and the agent has to explore another way, instead of halting the
+    turn on an approval prompt. Deliberately independent of the safety pipeline:
+    bash.py calls this regardless of is_super / safety_checker_enabled. The opt-out
+    is the guard's own switch: the root_fs_scan_guard_enabled DB setting
+    (System > Settings UI), or its env var force-disable RFS_GUARD_DISABLED=1
+    (config.ROOT_FS_SCAN_GUARD_ENABLED); bash.py also gates it on `_skip_safety` so a
+    script a human already approved runs as approved.
 
     Returns a safety-result-shaped dict on match, else None.
     """
     matched = [p for p in _ROOT_FS_SCAN_COMPILED if p["compiled"].search(code)]
     if not matched:
         return None
-    reasons = [p["description"] for p in matched]
-    approval_info = _generate_approval_info(
-        {"matched_patterns": matched}, {}, "bash")
-    from backend.tools.lib.snippet_focus import build_focus_snippet, compute_highlights
-    highlights = compute_highlights(code, matched)
-    approval_info["highlights"] = highlights
-    approval_info["focus_snippet"] = build_focus_snippet(code, highlights)
     return {
-        "level": "requires_approval",
+        "level": "dangerous",
         "score": sum(p["weight"] for p in matched),
-        "reasons": reasons,
+        "reasons": [p["description"] for p in matched],
         "blocked_patterns": ["root_filesystem_scan"],
-        "requires_approval": True,
-        "approval_info": approval_info,
+        "requires_approval": False,
     }
 
 
@@ -675,9 +665,6 @@ def _generate_approval_info(
     elif "sqlite_access" in categories or "sqlite_db_file" in categories:
         risk_level = "medium"
         description = "This action accesses local SQLite database files which may contain sensitive data."
-    elif "root_filesystem_scan" in categories:
-        risk_level = "medium"
-        description = "This action scans the entire root filesystem which can take a very long time and may expose sensitive system files."
     elif "privilege_escalation" in categories or "permission_escalation" in categories:
         risk_level = "medium"
         description = "This action may escalate privileges or change permissions."

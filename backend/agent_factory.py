@@ -108,6 +108,7 @@ from backend.agent_portability import (
     SUBAGENT_ID_RE,
     VARIABLE_KEY_RE,
 )
+from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from models.boolean import normalize_bool
 
 __all__ = [
@@ -161,7 +162,7 @@ ARTIFACT_TOOLS = frozenset({
     "copy_status",
 })
 
-VISION_TOOLS = frozenset({"describe_image"})
+VISION_TOOLS = frozenset({"describe_image", "describe_video"})
 
 #: Columns the factory manages on behalf of the server, never from a spec.
 SERVER_CONTROLLED_KEYS = frozenset({
@@ -215,10 +216,13 @@ DEFAULTS: Dict[str, Any] = {
     "agent_messaging_enabled": 1,
     "tool_compression_enabled": 1,
     "message_wrapper_enabled": 1,
+    "ask_user_enabled": 1,
     # Models
     "fallback_model_id": None,
     "model_id": None,
     "vision_model_id": None,
+    # Per-agent override of the model's reasoning effort; None inherits.
+    "reasoning_effort": None,
     # Media / runtime
     "audio_enabled": 0,
     "video_enabled": 0,
@@ -233,7 +237,6 @@ DEFAULTS: Dict[str, Any] = {
     "memory_engine": None,
     "kb_organizer_mode": None,
     # Feature gates
-    "enable_atg": 0,
     "enable_cmp": 0,
     "always_execute": 0,
 }
@@ -246,7 +249,7 @@ BOOLEAN_FIELDS = frozenset({
     "agent_messaging_enabled", "tool_compression_enabled",
     "message_wrapper_enabled", "audio_enabled", "video_enabled",
     "bash_exec_enabled", "inter_agent_clear_context", "builtin_tools_enabled",
-    "enable_atg", "enable_cmp", "always_execute",
+    "enable_cmp", "always_execute", "ask_user_enabled",
 })
 
 INTEGER_FIELDS = frozenset({"summarize_threshold", "summarize_tail", "attachment_max_size_mb"})
@@ -395,6 +398,11 @@ def _coerce_value(key: str, value: Any) -> Any:
         return _coerce_enum(key, value, MEMORY_ENGINES)
     if key == "kb_organizer_mode":
         return _coerce_enum(key, value, KB_ORGANIZER_MODES)
+    if key == "reasoning_effort":
+        try:
+            return normalize_reasoning_effort(value)
+        except InvalidReasoningEffort as exc:
+            raise SpecValidationError(str(exc)) from exc
     if not isinstance(value, str):
         raise SpecValidationError(f"Agent spec field '{key}' must be a string or null.")
     return value

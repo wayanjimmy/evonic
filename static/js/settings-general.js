@@ -15,26 +15,56 @@ window.settingsGeneral = {
         this._renderPresets();
 
         try {
-            const [general, models, defaultModel, classifier, cmpModel, decisionProfiles] = await Promise.all([
+            const [general, models, defaultModel, classifier, cmpModel, decisionProfiles, decisionDefaults] = await Promise.all([
                 apiGet("/api/settings/general"),
                 ModelsCache.get(),
                 apiGet("/api/settings/default-model").catch(() => null),
                 apiGet("/api/settings/task-classifier").catch(() => null),
                 apiGet("/api/settings/cmp-model").catch(() => null),
                 apiGet("/api/admin/decision-profiles").catch(() => ({profiles: []})),
+                apiGet("/api/admin/decision-default-models").catch(() => ({model_ids: []})),
             ]);
             if (!general || general.error) {
                 throw new Error((general && general.error) || "Failed to load settings");
             }
             this._fill(general);
+            const vision = this._getVisionChain();
+            if (vision) {
+                vision.setModels(models);
+                vision.setValue({
+                    mainId: general.vision_model_id || "",
+                    fallbackIds: Array.isArray(general.vision_fallback_model_ids)
+                        ? general.vision_fallback_model_ids
+                        : [general.vision_fallback_model_id, general.vision_fallback_model_2_id],
+                });
+            }
+            const chain = this._getModelChain();
+            if (chain) {
+                chain.setModels(models);
+                chain.setValue({
+                    mainId: defaultModel && defaultModel.model ? defaultModel.model.id : "",
+                    fallbackIds: Array.isArray(general.default_model_fallback_ids)
+                        ? general.default_model_fallback_ids
+                        : (general.default_model_fallback_id ? [general.default_model_fallback_id] : []),
+                });
+            }
+            const kbChain = this._getKbOrganizerChain();
+            if (kbChain) {
+                kbChain.setModels(models);
+                kbChain.setValue({
+                    mainId: general.kb_organizer_model_id || "",
+                    fallbackIds: general.kb_organizer_fallback_model_ids || [],
+                });
+            }
+            const decisionChain = this._getDecisionChain();
+            if (decisionChain) {
+                decisionChain.setModels(models);
+                const [mainId, ...fallbackIds] = decisionDefaults.model_ids || [];
+                decisionChain.setValue({ mainId: mainId || "", fallbackIds });
+            }
             await this._loadTwoFactorAuth();
+            await this._loadEvonetJoin();
             this._populateModelSelects(models, {
-                defaultModelId: defaultModel && defaultModel.model ? defaultModel.model.id : "",
-                defaultModelFallbackId: general.default_model_fallback_id || "",
-                visionModelId: general.vision_model_id || "",
-                visionFallbackModelId: general.vision_fallback_model_id || "",
-                visionFallbackModel2Id: general.vision_fallback_model_2_id || "",
-                kbOrganizerModelId: general.kb_organizer_model_id || "",
                 classifierModelId: classifier ? classifier.model_id || "" : "",
                 cmpModelId: cmpModel ? cmpModel.model_id || "" : "",
                 taskDecisionProfile: this._profile(decisionProfiles.profiles, "agent.task_complexity"),
@@ -54,6 +84,7 @@ window.settingsGeneral = {
             this._registerSpecialSaves();
             AutoSave.bind(pane);
             this._bindTwoFactorAuth();
+            this._bindEvonetJoin();
             // Repopulate model selects when the Models pane changes anything
             document.addEventListener("models:changed", async () => {
                 const models = await ModelsCache.get();
@@ -139,6 +170,215 @@ window.settingsGeneral = {
         });
     },
 
+    _evonetJoin: {token: "", serverUrl: ""},
+
+    _evonetJoinSnippets(token) {
+        const url = this._evonetJoin.serverUrl;
+        const script = "https://raw.githubusercontent.com/anvie/evonic/main/evonet/scripts/install.sh";
+        return {
+            oneliner: "curl -fsSL " + script + " | sh -s -- --server " + url + " --token " + token,
+            ansible: [
+                "- name: Install Evonet and join Evonic",
+                "  ansible.builtin.shell: |",
+                "    curl -fsSL " + script + " | sh -s -- --yes",
+                "  environment:",
+                "    EVONET_SERVER: " + url,
+                "    EVONET_JOIN_TOKEN: \"{{ evonet_join_token }}\"",
+                "  become: true",
+            ].join("\n"),
+        };
+    },
+
+    _renderEvonetJoin() {
+        const {token} = this._evonetJoin;
+        const input = document.getElementById("evonet-join-token");
+        if (input) input.value = token;
+        const masked = this._evonetJoinSnippets("ejt_••••••••");
+        const one = document.getElementById("evonet-join-snippet-oneliner");
+        const ans = document.getElementById("evonet-join-snippet-ansible");
+        if (one) one.textContent = masked.oneliner;
+        if (ans) ans.textContent = masked.ansible;
+    },
+
+    async _loadEvonetJoin() {
+        const toggle = document.getElementById("evonet-join-toggle");
+        if (!toggle) return;
+        const data = await apiGet("/api/settings/evonet-join");
+        if (!data || data.error) throw new Error((data && data.error) || "Failed to load Evonet join token");
+        this._evonetJoin = {token: data.token, serverUrl: data.server_url};
+        toggle.checked = !!data.enabled;
+        const details = document.getElementById("evonet-join-details");
+        if (details) details.classList.toggle("hidden", !data.enabled);
+        this._renderEvonetJoin();
+    },
+
+    _bindEvonetJoin() {
+        const toggle = document.getElementById("evonet-join-toggle");
+        if (!toggle || toggle.dataset.bound) return;
+        toggle.dataset.bound = "1";
+        const status = document.getElementById("evonet-join-status");
+        const details = document.getElementById("evonet-join-details");
+        const copy = async (text) => {
+            try {
+                await navigator.clipboard.writeText(text);
+                if (window.toast) toast.show("Copied", "success");
+            } catch (e) {
+                if (window.toast) toast.show("Copy failed", "error");
+            }
+        };
+        toggle.addEventListener("change", async () => {
+            const previous = !toggle.checked;
+            if (status) status.textContent = "Saving…";
+            try {
+                const data = await apiPut("/api/settings/evonet-join", {enabled: toggle.checked});
+                if (!data || !data.success) throw new Error((data && data.error) || "Failed to save");
+                if (details) details.classList.toggle("hidden", !data.enabled);
+                if (status) status.textContent = "Saved";
+            } catch (error) {
+                toggle.checked = previous;
+                if (status) status.textContent = "Failed to save";
+                if (window.toast) toast.show(error.message, "error");
+            }
+        });
+        document.getElementById("evonet-join-show").addEventListener("click", (e) => {
+            const input = document.getElementById("evonet-join-token");
+            const hidden = input.type === "password";
+            input.type = hidden ? "text" : "password";
+            e.target.textContent = hidden ? "Hide" : "Show";
+        });
+        document.getElementById("evonet-join-copy").addEventListener("click", () => copy(this._evonetJoin.token));
+        document.querySelectorAll("[data-evonet-copy]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const real = this._evonetJoinSnippets(this._evonetJoin.token);
+                copy(btn.dataset.evonetCopy.endsWith("ansible") ? real.ansible : real.oneliner);
+            });
+        });
+        document.getElementById("evonet-join-regenerate").addEventListener("click", async () => {
+            if (!confirm("Regenerate the join token? Scripts using the old token will stop working. Workplaces that already joined are not affected.")) return;
+            try {
+                const data = await apiPost("/api/settings/evonet-join/regenerate", {});
+                if (!data || !data.success) throw new Error((data && data.error) || "Failed to regenerate");
+                this._evonetJoin.token = data.token;
+                this._renderEvonetJoin();
+                if (window.toast) toast.show("Join token regenerated", "success");
+            } catch (error) {
+                if (window.toast) toast.show(error.message, "error");
+            }
+        });
+    },
+
+    /* ---- Default model chain (ModelChain component) ---- */
+    _modelChain: null,
+
+    _getModelChain() {
+        if (this._modelChain) return this._modelChain;
+        const root = document.getElementById("default-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._modelChain = new ModelChain(root, {
+            eligible: (model) => !!model.enabled,
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPost("/api/settings/batch", {
+                    settings: { default_model_id: mainId, default_model_fallback_ids: fallbackIds },
+                });
+                if (!res || res.success === false) throw new Error((res && res.error) || "Save failed");
+                if (res.errors && res.errors.length) throw new Error(res.errors.join("; "));
+                const r = res.results || {};
+                return {
+                    mainId: r.default_model_id || mainId,
+                    fallbackIds: Array.isArray(r.default_model_fallback_ids)
+                        ? r.default_model_fallback_ids : fallbackIds,
+                };
+            },
+        });
+        return this._modelChain;
+    },
+
+    _visionChain: null,
+
+    _getVisionChain() {
+        if (this._visionChain) return this._visionChain;
+        const root = document.getElementById("vision-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._visionChain = new ModelChain(root, {
+            mainLabel: "Primary",
+            mainEmptyText: "Auto-detect (first vision-capable model)",
+            requireMain: false,
+            eligible: (model) => !!model.enabled && !!model.vision_supported,
+            ineligibleLabel: "No vision",
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPost("/api/settings/batch", {
+                    settings: { vision_model_id: mainId, vision_fallback_model_ids: fallbackIds },
+                });
+                if (!res || res.success === false) throw new Error((res && res.error) || "Save failed");
+                if (res.errors && res.errors.length) throw new Error(res.errors.join("; "));
+                const r = res.results || {};
+                return {
+                    mainId: "vision_model_id" in r ? r.vision_model_id : mainId,
+                    fallbackIds: Array.isArray(r.vision_fallback_model_ids)
+                        ? r.vision_fallback_model_ids : fallbackIds,
+                };
+            },
+        });
+        return this._visionChain;
+    },
+
+    _decisionChain: null,
+
+    _getDecisionChain() {
+        if (this._decisionChain) return this._decisionChain;
+        const root = document.getElementById("decision-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._decisionChain = new ModelChain(root, {
+            requireMain: false,
+            mainEmptyText: "Not set",
+            eligible: (model) => !!model.enabled && model.type === "decision",
+            ineligibleLabel: "Not a decision model",
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPut("/api/admin/decision-default-models", {
+                    model_ids: [mainId, ...fallbackIds].filter(Boolean),
+                });
+                if (!res || res.success === false) {
+                    const err = res && res.error;
+                    throw new Error((err && err.message) || "Save failed");
+                }
+                const [savedMain, ...savedFallbacks] = res.model_ids || [];
+                return { mainId: savedMain || "", fallbackIds: savedFallbacks };
+            },
+        });
+        return this._decisionChain;
+    },
+
+    _kbOrganizerChain: null,
+
+    _getKbOrganizerChain() {
+        if (this._kbOrganizerChain) return this._kbOrganizerChain;
+        const root = document.getElementById("kb-organizer-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._kbOrganizerChain = new ModelChain(root, {
+            mainLabel: "Organizer",
+            mainEmptyText: "Agent's own model",
+            requireMain: false,
+            eligible: (model) => !!model.enabled,
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPost("/api/settings/batch", {
+                    settings: {
+                        kb_organizer_model_id: mainId,
+                        kb_organizer_fallback_model_ids: fallbackIds,
+                    },
+                });
+                if (!res || res.success === false) throw new Error((res && res.error) || "Save failed");
+                if (res.errors && res.errors.length) throw new Error(res.errors.join("; "));
+                const r = res.results || {};
+                return {
+                    mainId: "kb_organizer_model_id" in r ? r.kb_organizer_model_id : mainId,
+                    fallbackIds: Array.isArray(r.kb_organizer_fallback_model_ids)
+                        ? r.kb_organizer_fallback_model_ids : fallbackIds,
+                };
+            },
+        });
+        return this._kbOrganizerChain;
+    },
+
     _profile(profiles, key) {
         return (profiles || []).find((profile) => profile.profile_key === key) || null;
     },
@@ -149,12 +389,6 @@ window.settingsGeneral = {
             return el ? el.value : "";
         };
         return {
-            defaultModelId: val("default-model-select"),
-            defaultModelFallbackId: val("default-model-fallback-select"),
-            visionModelId: val("vision-model-select"),
-            visionFallbackModelId: val("vision-fallback-model-select"),
-            visionFallbackModel2Id: val("vision-fallback-model-2-select"),
-            kbOrganizerModelId: val("kb-organizer-model-select"),
             classifierModelId: val("task-classifier-model-select"),
             cmpModelId: val("cmp-model-select"),
             taskDecisionProfile: this._profileFromSelect("agent.task_complexity", "task-classifier-decision-model-select"),
@@ -173,7 +407,7 @@ window.settingsGeneral = {
     },
 
     _populateModelSelects(models, current) {
-        const fill = (id, list, selectedId, emptyLabel) => {
+        const fill = (id, list, selectedId, emptyLabel, kind) => {
             const el = document.getElementById(id);
             if (!el) return;
             if (list.length === 0) {
@@ -184,64 +418,34 @@ window.settingsGeneral = {
             ui.populateModelSelect(el, list, {
                 selectedValue: selectedId || "",
                 emptyLabel: emptyLabel,
+                kind: kind,
             });
         };
 
         const enabled = models.filter((m) => m.enabled);
-        // Uses the same canonical model-capabilities/v1 vocabulary as the registry.
-        const decisionCompatible = enabled.filter((model) => {
-            const operations = (model.capabilities && model.capabilities.operations) || {};
-            const schemaVersions = (model.capabilities && model.capabilities.schema_versions) || [];
-            return Boolean(
-                operations.decision && operations.decision !== "unsupported" &&
-                operations.strict_output && operations.strict_output !== "unsupported" &&
-                Array.isArray(schemaVersions) && schemaVersions.includes("decision-schema/v1"),
-            );
-        });
+        const decisionCompatible = enabled.filter((model) => model.type === "decision");
         fill(
             "task-classifier-decision-model-select",
             decisionCompatible,
             current.taskDecisionProfile && current.taskDecisionProfile.primary_model_id,
             "Use legacy Task Classifier",
+            "decision",
         );
         fill(
             "cmp-decision-model-select",
             decisionCompatible,
             current.cmpDecisionProfile && current.cmpDecisionProfile.primary_model_id,
             "Use legacy CMP classifier",
+            "decision",
         );
-        fill("default-model-select", models, current.defaultModelId, "— Select model —");
-        fill(
-            "default-model-fallback-select",
-            enabled,
-            current.defaultModelFallbackId,
-            "None / disabled",
-        );
-        fill(
-            "vision-model-select",
-            enabled.filter((m) => m.vision_supported),
-            current.visionModelId,
-            "Auto-detect (first vision-capable model)",
-        );
-        const visionModels = enabled.filter((m) => m.vision_supported);
-        fill(
-            "vision-fallback-model-select",
-            visionModels,
-            current.visionFallbackModelId,
-            "No fallback",
-        );
-        fill(
-            "vision-fallback-model-2-select",
-            visionModels,
-            current.visionFallbackModel2Id,
-            "No fallback",
-        );
-        fill(
-            "kb-organizer-model-select",
-            enabled,
-            current.kbOrganizerModelId,
-            "Use agent’s default model",
-        );
+        const chain = this._getModelChain();
+        if (chain) chain.setModels(models);
+        const vision = this._getVisionChain();
+        if (vision) vision.setModels(models);
+        const kbChain = this._getKbOrganizerChain();
+        if (kbChain) kbChain.setModels(models);
+        const decisionChain = this._getDecisionChain();
+        if (decisionChain) decisionChain.setModels(models);
         fill(
             "task-classifier-model-select",
             models,

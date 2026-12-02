@@ -33,7 +33,9 @@ function _walkSanitize(node) {
         if (child.nodeType === Node.ELEMENT_NODE) {
             const tag = child.tagName.toLowerCase();
             if (!ALLOWED_TAGS.has(tag)) {
-                // Replace with its children (keep text content)
+                // Replace with its children (keep text content). Sanitize them
+                // first: once hoisted they are no longer in this loop's snapshot.
+                _walkSanitize(child);
                 while (child.firstChild) node.insertBefore(child.firstChild, child);
                 node.removeChild(child);
                 continue;
@@ -726,6 +728,19 @@ function _computeLineDiff(oldLines, newLines) {
     return ops.reverse();
 }
 
+// Renders unified-diff text with the shared patch viewer (js/patch-viewer.js).
+// Returns null when the viewer is unavailable or the text has no @@ hunks, so
+// callers can fall back to highlightDiff.
+function _renderPatchViewer(patchText, maxHeight) {
+    const viewer = typeof window !== 'undefined' && window.EvPatchViewer;
+    if (!viewer) return null;
+    const hasHunks = viewer.parse(patchText).files.some(f => f.hunks.length);
+    if (!hasHunks) return null;
+    const $box = $('<div class="mt-0.5">').html(viewer.render(patchText));
+    if (maxHeight) $box.css({ 'max-height': maxHeight + 'px', 'overflow-y': 'auto' });
+    return $box;
+}
+
 function _renderStrReplaceDiff(oldStr, newStr, filePath) {
     const oldLines = String(oldStr).split('\n'), newLines = String(newStr).split('\n');
     const ops = _computeLineDiff(oldLines, newLines);
@@ -742,6 +757,7 @@ function _renderStrReplaceDiff(oldStr, newStr, filePath) {
     if (hs !== -1) hunks.push([hs,he]);
 
     let html = '';
+    let patchText = filePath ? `--- ${filePath}\n+++ ${filePath}\n` : '';
     if (filePath) html += `<span class="hl-diff-filename">--- ${escape(String(filePath))}</span>\n<span class="hl-diff-filename">+++ ${escape(String(filePath))}</span>\n`;
     for (const [lo, hi] of hunks) {
         let oldLn=1,newLn=1;
@@ -749,6 +765,11 @@ function _renderStrReplaceDiff(oldStr, newStr, filePath) {
         let oldC=0,newC=0;
         for (let k=lo;k<=hi;k++) { if(ops[k].type!=='add') oldC++; if(ops[k].type!=='remove') newC++; }
         html += `<span class="hl-diff-header">@@ -${oldLn},${oldC} +${newLn},${newC} @@</span>\n`;
+        patchText += `@@ -${oldLn},${oldC} +${newLn},${newC} @@\n`;
+        for (let k = lo; k <= hi; k++) {
+            const { type, line } = ops[k];
+            patchText += (type === 'add' ? '+' : type === 'remove' ? '-' : ' ') + line + '\n';
+        }
         for (let k = lo; k <= hi;) {
             const { type, line } = ops[k];
             if (type === 'remove') {
@@ -763,7 +784,8 @@ function _renderStrReplaceDiff(oldStr, newStr, filePath) {
             k++;
         }
     }
-    return $('<pre class="diff-code-block mt-0.5" style="max-height:400px;overflow-y:auto">').html(html);
+    return _renderPatchViewer(patchText, 400)
+        || $('<pre class="diff-code-block mt-0.5" style="max-height:400px;overflow-y:auto">').html(html);
 }
 
 function _buildToolCallDetail(tool, args, paramTypes) {
@@ -792,7 +814,8 @@ function _buildToolCallDetail(tool, args, paramTypes) {
     for (const {key, value, view} of blockParams) {
         $wrap.append($('<div class="text-[10px] uppercase tracking-wide text-blue-400 font-semibold mt-1.5">').text(key));
         if (view === 'code') $wrap.append($('<pre class="runpy-code-block mt-0.5">').html(highlightPython(String(value))));
-        else if (view === 'diff') $wrap.append($('<pre class="diff-code-block mt-0.5">').html(highlightDiff(String(value))));
+        else if (view === 'diff') $wrap.append(_renderPatchViewer(String(value))
+            || $('<pre class="diff-code-block mt-0.5">').html(highlightDiff(String(value))));
         else $wrap.append($('<pre class="text-xs bg-gray-50 dark:bg-gray-900 border border-gray-200 rounded p-2 overflow-x-auto font-mono text-gray-700 max-h-[300px] whitespace-pre-wrap">').text(String(value)));
     }
     return $wrap;
@@ -867,6 +890,15 @@ export function buildTimelineEntry(ev, isActive) {
         borderClass = 'border-yellow-300'; icon = uiIcon('retry', 14); label = 'Mencoba Ulang'; labelClass = 'text-yellow-600'; spinnerColor = '#f59e0b';
         $summary = $('<span class="text-[11px] text-gray-400 truncate max-w-[780px]">').text(ev.message || `Mencoba ulang... (${ev.retry_count}/${ev.max_retries})`);
         $detail = null;
+
+    } else if (ev.type === 'fallback') {
+        borderClass = 'border-amber-400'; icon = uiIcon('retry', 14); label = 'Fallback Model'; labelClass = 'text-amber-600'; spinnerColor = '#f59e0b';
+        const _fbName = ev.fallback_model ? `: ${ev.fallback_model}` : '';
+        $summary = $('<span class="text-[11px] text-amber-600 truncate max-w-[780px]">').text(
+            (ev.restored_from_state ? 'Using fallback model' : 'Switched to fallback model') + _fbName);
+        $detail = ev.primary_error
+            ? $('<pre class="whitespace-pre-wrap dark:text-gray-200 break-words text-[11px] text-gray-700">').text(`Primary model failed: ${ev.primary_error}`)
+            : null;
 
     } else {
         return null;
@@ -1286,6 +1318,15 @@ export function buildMessageBubble(role, content, opts = {}, cfg = {}) {
             'background': 'transparent'
         });
         $bubble.find('em').css('color', '#6b8e6b');
+        // A failed command (the server only prints a non-zero exit code) offers
+        // a hand-off: the page quotes it into the composer for the user to send.
+        const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
+        if ($exit.length && typeof cfg.onAskAgent === 'function') {
+            $exit.after(' ', $('<button type="button">').text('ask agent to check')
+                .attr('title', 'Quote this command and its output in the message box')
+                .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
+                .on('click', () => cfg.onAskAgent(content)));
+        }
         $bubble.find('img').each(function() {
             const $img = $(this);
             _wrapImageWithDownload($img);

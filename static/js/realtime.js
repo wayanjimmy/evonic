@@ -36,6 +36,8 @@ var RealtimeClient = (function () {
         this._paused = false;
         this._onAuthExpired = opts.onAuthExpired || function () { window.location.href = '/login'; };
         this._visibilityBound = false;
+        // Hidden tabs disconnect by default; browser notifications need to stay connected.
+        this._pauseWhenHidden = opts.pauseWhenHidden !== false;
         this._unloadHandlers = [];  // cleanup hooks registered by consumers
     }
 
@@ -136,10 +138,11 @@ var RealtimeClient = (function () {
             'agent_busy_changed', 'agent_turn_complete', 'whatsapp_bridge_status',
             'panel_updated',
             'approval_required', 'approval_resolved',
+            'question_required', 'question_resolved',
             'update_status', 'update_done',
             'turn_begin', 'thinking', 'tool_call_started', 'tool_executed',
             'state:changed', 'state_changed', 'tasks:auto_transition', 'tasks:stale',
-            'response_chunk', 'done', 'retry', 'message_injected',
+            'response_chunk', 'done', 'retry', 'fallback', 'message_injected',
             'message_injection_applied', 'message_received', 'turn_queued',
             'whatsapp_restriction_warning', 'session_clear', 'turn_split',
             'connector_connected', 'connector_disconnected', 'connector_paired',
@@ -240,6 +243,11 @@ var RealtimeClient = (function () {
         if (evtName === 'approval_required' || evtName === 'approval_resolved') {
             return 'approvals';
         }
+        // Question channel events (the chat channel journals the same names,
+        // but no chat consumer listens for them)
+        if (evtName === 'question_required' || evtName === 'question_resolved') {
+            return 'questions';
+        }
         // Update channel events
         if (evtName === 'update_status' || evtName === 'update_done') {
             return 'update';
@@ -250,7 +258,7 @@ var RealtimeClient = (function () {
             evtName === 'state:changed' || evtName === 'state_changed' ||
             evtName === 'tasks:auto_transition' || evtName === 'tasks:stale' ||
             evtName === 'response_chunk' || evtName === 'done' ||
-            evtName === 'retry' || evtName === 'message_injected' ||
+            evtName === 'retry' || evtName === 'fallback' || evtName === 'message_injected' ||
             evtName === 'message_injection_applied' || evtName === 'message_received' ||
             evtName === 'whatsapp_restriction_warning' || evtName === 'session_clear' ||
             evtName === 'turn_split') {
@@ -272,7 +280,7 @@ var RealtimeClient = (function () {
     // ---- Visibility change handling ----
 
     RealtimeClient.prototype._bindVisibility = function () {
-        if (this._visibilityBound) return;
+        if (this._visibilityBound || !this._pauseWhenHidden) return;
         this._visibilityBound = true;
         var self = this;
         document.addEventListener('visibilitychange', function () {
@@ -295,7 +303,7 @@ var RealtimeClient = (function () {
 
 /**
  * getSharedRealtime([opts]) — Returns the single shared RealtimeClient instance
- * for global channels (status, approvals, update). The first caller triggers
+ * for global channels (status, approvals, questions, update). The first caller triggers
  * creation + start; subsequent callers receive the same instance for handler
  * registration. The singleton is creation-order agnostic — any script can call
  * it at any point during page load and handlers registered before start() will
@@ -322,10 +330,10 @@ function getSharedRealtime(opts) {
         return window[wpKey];
     }
 
-    // Global singleton for status, approvals, update.
+    // Global singleton for status, approvals, questions, update.
     if (!window._evSharedRT) {
         window._evSharedRT = new RealtimeClient({
-            channels: 'status,approvals,update'
+            channels: 'status,approvals,questions,update'
         });
         window._evSharedRT.start();
 

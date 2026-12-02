@@ -8,7 +8,6 @@ python-telegram-bot>=21.0
 discord.py>=2.3
 Pillow>=10.0
 opencv-python-headless>=4.10
-rapidfuzz>=3.0
 APScheduler>=3.10
 paramiko>=3.0
 cryptography>=3.4
@@ -17,3 +16,6 @@ tomli>=2.0
 tavily-python>=0.5.0
 # optional: document (PDF/Office) -> Markdown conversion for read_attachment
 firecrawl-anydoc>=0.1.6
+# terminal chat UI (./evonic terminal)
+rich>=13.7
+prompt_toolkit>=3.0

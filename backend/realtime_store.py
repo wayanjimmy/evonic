@@ -700,16 +700,35 @@ class RealtimeStore:
         }, agent_id=turn['agent_id'], session_id=turn['session_id'])
 
     def interrupt_stale_turns(self) -> list[dict]:
+        """Boot recovery: finalize turns left behind by a previous process.
+
+        Rows owned by ANOTHER live process are skipped: a helper script that
+        imports the runtime while the server is up must not mark the server's
+        running turns as interrupted.  Rows with this process's own pid are
+        always stale here (recovery runs once, at boot, before this process has
+        started any turn), which also covers a restart that reuses the same pid.
+        """
         key = (os.getpid(), self._resolve_db_path())
         with self._recovery_lock:
             if key in self._recovered:
                 return []
-            self._maybe_cleanup(_now_ms())
-            stale = self.active_turns()
+            now = _now_ms()
+            self._maybe_cleanup(now)
+            stale = [t for t in self.active_turns() if not self._owned_by_live_peer(t, now)]
             for turn in stale:
                 self._finalize_turn(turn, 'server_restart')
             self._recovered.add(key)
             return stale
+
+    @staticmethod
+    def _owned_by_live_peer(turn: dict, now: int) -> bool:
+        """True when another live process still owns this turn (same liveness
+        rule as ``reap_stale_turns``: a running turn must also have a fresh heartbeat)."""
+        pid = turn['owner_pid']
+        if pid == os.getpid() or not _pid_alive(pid):
+            return False
+        return (turn['state'] != 'running'
+                or now - (turn['updated_at_ms'] or 0) <= STALE_TURN_HEARTBEAT_MS)
 
     def reap_stale_turns(self) -> list[dict]:
         """Clear busy state left behind by a crashed worker or a hung turn.
@@ -782,6 +801,25 @@ class RealtimeStore:
 realtime_store = RealtimeStore()
 
 
+def should_notify_sidebar(data: dict) -> bool:
+    """Whether a finished turn may raise a sidebar bubble / unread state.
+
+    Background work that nobody is waiting for in the UI — a one-shot question asked by a plugin or
+    another agent (``__agent__oneshot__*`` sessions) — must not pop up as an unread agent. The session
+    still receives its own ``chat/done`` event, so its page renders normally.
+    """
+    if data.get('silent') or data.get('notify_sidebar') is False:
+        return False
+    external_user_id = str(data.get('external_user_id') or '')
+    if not external_user_id:
+        return True
+    try:
+        from backend.agent_oneshot import is_oneshot_external_id
+        return not is_oneshot_external_id(external_user_id)
+    except Exception:                                  # never silence a real user turn on import trouble
+        return True
+
+
 def record_internal_event(event_name: str, data: dict) -> list[int]:
     """Normalize one raw runtime event into durable public SSE events."""
     session_id = data.get('session_id') or None
@@ -824,7 +862,7 @@ def record_internal_event(event_name: str, data: dict) -> list[int]:
             'reason': data.get('reason'),
         }
         specs.append(('chat', 'done', done))
-        if data.get('response') and not data.get('is_error'):
+        if data.get('response') and not data.get('is_error') and should_notify_sidebar(data):
             specs.append(('status', 'agent_turn_complete', {
                 'agent_id': agent_id or '',
                 'agent_name': data.get('agent_name', ''),
@@ -861,6 +899,14 @@ def record_internal_event(event_name: str, data: dict) -> list[int]:
             'retry_count': data.get('retry_count', 0),
             'max_retries': data.get('max_retries', 0),
             'error_type': data.get('error_type', ''),
+            'message': data.get('user_message', ''),
+        }))
+    elif event_name == 'llm_fallback':
+        specs.append(('chat', 'fallback', {
+            'fallback_model': data.get('fallback_model', ''),
+            'primary_error': data.get('primary_error', ''),
+            'restored_from_state': data.get('restored_from_state', False),
+            'global_default_fallback': data.get('global_default_fallback', False),
             'message': data.get('user_message', ''),
         }))
     elif event_name in {'approval_required', 'approval_resolved'}:

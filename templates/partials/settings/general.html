@@ -3,6 +3,7 @@
    handles persistence and per-row feedback. Toggles are written inline
    (same .dyn-toggle pattern as partials/toggle.html) so they can carry
    data attributes. #}
+{% from 'partials/model_chain.html' import model_chain %}
 
 <!-- ================= Appearance ================= -->
 <section class="setting-group subpage" id="group-appearance" data-page="general-appearance">
@@ -64,106 +65,17 @@
     </div>
     <p class="setting-group-desc">Default, fallback and vision models, and how tasks are routed.</p>
     <div class="setting-group-body">
-        <div class="setting-row stacked" data-search="default llm model global agents evaluations">
-            <div class="setting-row-text">
-                <div class="setting-row-title">Default LLM Model</div>
-                <div class="setting-row-desc">
-                    Global default model for all agents and evaluations.
-                </div>
-            </div>
-            <div class="setting-row-control">
-                <select id="default-model-select" class="setting-select"
-                        data-setting-key="default_model_id">
-                    <option value="">Loading models…</option>
-                </select>
-                <span class="save-status" aria-live="polite"></span>
-            </div>
-        </div>
-        <div class="setting-row stacked" data-search="default model fallback backup reliability">
-            <div class="setting-row-text">
-                <div class="setting-row-title">Default Model Fallback</div>
-                <div class="setting-row-desc">Backup model used when the global default model fails.</div>
-            </div>
-            <div class="setting-row-control">
-                <select id="default-model-fallback-select" class="setting-select"
-                        data-setting-key="default_model_fallback_id">
-                    <option value="">Loading models...</option>
-                </select>
-                <span class="save-status" aria-live="polite"></span>
-            </div>
-        </div>
-        <section class="setting-subgroup vision-models-group" aria-label="Vision Models">
-            <div class="setting-subgroup-head">
-                <i data-lucide="eye" aria-hidden="true"></i>
-                <h4>Vision models</h4>
-                <p>Primary model and fallback order used to describe images.</p>
-            </div>
-            <div class="setting-subgroup-body">
-                <div class="setting-row stacked" data-search="vision primary fallback describe image analysis multimodal">
-                    <div class="setting-row-text">
-                        <div class="setting-row-title">Vision Model (Primary)</div>
-                        <div class="setting-row-desc">
-                            First vision-capable model used by the <code>describe_image</code>
-                            tool. Only models with vision support are listed.
-                        </div>
-                    </div>
-                    <div class="setting-row-control">
-                        <select id="vision-model-select" class="setting-select"
-                                data-setting-key="vision_model_id">
-                            <option value="">Loading models…</option>
-                        </select>
-                        <span class="save-status" aria-live="polite"></span>
-                    </div>
-                </div>
-                <div class="setting-row stacked" data-search="vision fallback 1 model secondary backup describe image">
-                    <div class="setting-row-text">
-                        <div class="setting-row-title">Vision Fallback 1</div>
-                        <div class="setting-row-desc">
-                            First backup model used when the primary vision model fails.
-                        </div>
-                    </div>
-                    <div class="setting-row-control">
-                        <select id="vision-fallback-model-select" class="setting-select"
-                                data-setting-key="vision_fallback_model_id">
-                            <option value="">Loading models…</option>
-                        </select>
-                        <span class="save-status" aria-live="polite"></span>
-                    </div>
-                </div>
-                <div class="setting-row stacked" data-search="vision fallback 2 model tertiary backup describe image">
-                    <div class="setting-row-text">
-                        <div class="setting-row-title">Vision Fallback 2</div>
-                        <div class="setting-row-desc">
-                            Second backup model used when the primary model and Fallback 1 fail.
-                        </div>
-                    </div>
-                    <div class="setting-row-control">
-                        <select id="vision-fallback-model-2-select" class="setting-select"
-                                data-setting-key="vision_fallback_model_2_id">
-                            <option value="">Loading models…</option>
-                        </select>
-                        <span class="save-status" aria-live="polite"></span>
-                    </div>
-                </div>
-            </div>
-        </section>
-        <div class="setting-row stacked" data-search="kb organizer model knowledge base memory vault background sub-agent">
-            <div class="setting-row-text">
-                <div class="setting-row-title">KB Organizer Model</div>
-                <div class="setting-row-desc">
-                    Model used by the KB Organizer background sub-agent that files
-                    conversation knowledge into each agent's memory vault. Defaults
-                    to the agent's own model when unset.
-                </div>
-            </div>
-            <div class="setting-row-control">
-                <select id="kb-organizer-model-select" class="setting-select"
-                        data-setting-key="kb_organizer_model_id">
-                    <option value="">Loading models…</option>
-                </select>
-                <span class="save-status" aria-live="polite"></span>
-            </div>
-        </div>
+        {{ model_chain('default-model-chain', 'Default model & fallbacks',
+                       'The main model is used by every agent and evaluation that has no model of its own. If it fails, the fallbacks are tried from top to bottom.',
+                       fallbacks=5, search='default llm model fallback chain backup reliability global agents evaluations') }}
+        {{ model_chain('vision-model-chain', 'Vision models',
+                       'Used by the describe_image tool. If the primary model fails, the fallbacks are tried from top to bottom. Leave it empty to use the first vision-capable model. Only models with vision support can be picked.',
+                       fallbacks=5, main_label='Primary',
+                       search='vision primary fallback describe image analysis multimodal') }}
+        {{ model_chain('kb-organizer-model-chain', 'KB Organizer model & fallbacks',
+                       "Model used by the KB Organizer background sub-agent that files conversation knowledge into each agent's memory vault. If it fails, the fallbacks are tried from top to bottom. Leave the main model empty to use the agent's own model.",
+                       fallbacks=5, main_label='Organizer',
+                       search='kb organizer model knowledge base memory vault background sub-agent fallback chain') }}
         <div class="setting-row" data-search="kb organizer vault janitor nightly schedule time memory cleanup">
             <div class="setting-row-text">
                 <div class="setting-row-title">KB Organizer Schedule</div>
@@ -178,6 +90,10 @@
                 <span class="save-status" aria-live="polite"></span>
             </div>
         </div>
+        {{ model_chain('decision-model-chain', 'Default decision models',
+                       'Used by every decision profile that has no model of its own. The main model is tried first; if it fails, the fallbacks are tried from top to bottom. Only decision models can be picked.',
+                       fallbacks=4, main_label='Main',
+                       search='decision profile default models fallback chain structured classifier') }}
         <div class="setting-row" data-search="task classifier trivial complex planning skip classify">
             <div class="setting-row-text">
                 <div class="setting-row-title">Task Classifier</div>
@@ -322,9 +238,9 @@
             <div class="setting-row-text">
                 <div class="setting-row-title">Root Filesystem Scan Guard</div>
                 <div class="setting-row-desc">
-                    Ask for approval before running a root-wide scan
+                    Auto-reject root-wide scans
                     (<code>find /</code>, <code>tree /</code>) &mdash; a full-root scan can
-                    stall the turn. Applies to every agent, including super agents and
+                    stall the turn, so the agent is told to search a narrower path instead. Applies to every agent, including super agents and
                     agents with the Safety Checker off. When disabled, root scans run
                     directly. The <code>RFS_GUARD_DISABLED=1</code> env var overrides this
                     setting and force-disables the guard.
@@ -630,6 +546,37 @@
                     <span class="dyn-toggle"></span>
                 </label>
                 <span class="save-status" aria-live="polite"></span>
+            </div>
+        </div>
+        <div class="setting-row" data-search="evonet join token auto register enroll workplace install ansible">
+            <div class="setting-row-text">
+                <div class="setting-row-title">Evonet Join Token</div>
+                <div class="setting-row-desc">
+                    Let Evonet clients register themselves: any device that presents this token
+                    gets a workplace created automatically, with no pairing code. Keep it secret.
+                    Regenerating it does not disconnect workplaces that already joined.
+                </div>
+                <div id="evonet-join-details" class="mt-3 space-y-2 hidden">
+                    <div class="flex items-center gap-2">
+                        <input type="password" id="evonet-join-token" readonly
+                               class="flex-1 min-w-0 px-2 py-1 text-xs font-mono border border-gray-300 dark:border-gray-600 rounded bg-gray-50 dark:bg-gray-900">
+                        <button type="button" id="evonet-join-show" class="text-xs px-2 py-1 border rounded">Show</button>
+                        <button type="button" id="evonet-join-copy" class="text-xs px-2 py-1 border rounded">Copy</button>
+                        <button type="button" id="evonet-join-regenerate" class="text-xs px-2 py-1 border rounded text-red-600">Regenerate</button>
+                    </div>
+                    <div class="text-xs text-gray-500">Install on a node (interactive or automated):</div>
+                    <pre id="evonet-join-snippet-oneliner" class="text-xs font-mono p-2 rounded bg-gray-50 dark:bg-gray-900 overflow-x-auto whitespace-pre-wrap break-all"></pre>
+                    <button type="button" class="text-xs px-2 py-1 border rounded" data-evonet-copy="evonet-join-snippet-oneliner">Copy one-liner</button>
+                    <pre id="evonet-join-snippet-ansible" class="text-xs font-mono p-2 rounded bg-gray-50 dark:bg-gray-900 overflow-x-auto whitespace-pre"></pre>
+                    <button type="button" class="text-xs px-2 py-1 border rounded" data-evonet-copy="evonet-join-snippet-ansible">Copy Ansible task</button>
+                </div>
+            </div>
+            <div class="setting-row-control">
+                <label class="relative inline-flex items-center cursor-pointer">
+                    <input type="checkbox" id="evonet-join-toggle" class="sr-only peer">
+                    <span class="dyn-toggle"></span>
+                </label>
+                <span class="save-status" id="evonet-join-status" aria-live="polite"></span>
             </div>
         </div>
     </div>

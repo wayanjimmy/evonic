@@ -14,6 +14,7 @@ Guard rails:
 - Rate limit: max 10 messages per (sender, target) pair per 60 seconds
 - Depth limit: max 3 hops in a chain (A→B→C→stop) to prevent infinite loops
 - Global rate limit: max 30 messages per sender per 60 seconds (across all targets)
+- Duplicate guard: identical calls (same target, message, session, vars) within 60 seconds are refused
 - Fan-out limit: max 5 unique targets per 5-second window (per LLM turn)
 """
 
@@ -24,7 +25,7 @@ import atexit
 import threading
 from queue import Queue, Empty
 from collections import defaultdict
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from backend.agent_state import AgentState
 from backend.logging_config import get_logger
@@ -44,6 +45,12 @@ _GLOBAL_RATE_LIMIT_WINDOW = 60  # seconds
 # Fan-out limit: max unique targets per sender per short window (proxy for "one LLM turn")
 _FANOUT_MAX_TARGETS = 5
 _FANOUT_WINDOW = 5  # seconds
+
+# Duplicate guard: identical calls (same target, message, session, vars) within this window are refused
+_DUPLICATE_WINDOW = 60  # seconds
+
+# Duplicate state: maps (sender_id, call fingerprint) → timestamp of last accepted send
+_duplicate_buckets: Dict[tuple, float] = {}
 
 # Rate limit state: maps (sender_id, target_id) → list of timestamps
 _rate_limit_buckets: Dict[tuple, list] = defaultdict(list)
@@ -75,6 +82,18 @@ def _check_rate_limit(sender_id: str, target_id: str) -> bool:
     if len(_rate_limit_buckets[key]) >= _RATE_LIMIT_MAX:
         return False
     _rate_limit_buckets[key].append(now)
+    return True
+
+
+def _check_duplicate(sender_id: str, fingerprint: str) -> bool:
+    """Return True if the call is new, False if an identical one was sent within the window."""
+    now = time.time()
+    for k in [k for k, t in _duplicate_buckets.items() if now - t >= _DUPLICATE_WINDOW]:
+        _duplicate_buckets.pop(k, None)
+    key = (sender_id, fingerprint)
+    if key in _duplicate_buckets:
+        return False
+    _duplicate_buckets[key] = now
     return True
 
 
@@ -401,6 +420,20 @@ def _exec_send_agent_message(args: dict, agent_context: dict) -> dict:
             )
             # If we can't read the focus state, err on the side of allowing the message.
 
+    # Duplicate guard — agents sometimes repeat the exact same call; refuse it within the window
+    fingerprint = json.dumps(
+        [target_id, message, args.get('session') or '', sanitized_vars or {}],
+        sort_keys=True, default=str,
+    )
+    if not _check_duplicate(sender_id, fingerprint):
+        _logger.warning("Duplicate send_agent_message from '%s' to '%s' blocked.", sender_id, target_id)
+        return {
+            'error': (
+                f"Duplicate message blocked: an identical message was already sent to '{target_id}' "
+                f"within the last {_DUPLICATE_WINDOW}s. Do not resend it; wait for the reply."
+            )
+        }
+
     # Global rate limit — cap total messages per sender across all targets
     if not _check_global_rate_limit(sender_id):
         _logger.warning(
@@ -459,11 +492,20 @@ def _exec_send_agent_message(args: dict, agent_context: dict) -> dict:
 
     from backend.agent_report_to import resolve_report_to_from_context
 
+    from backend.agent_oneshot import is_oneshot_external_id
+
     reply_to_id = str(uuid.uuid4())
-    report_to_id, report_to_channel_id, session_id = resolve_report_to_from_context(
-        agent_context, sender_id,
-    )
-    if (agent_context.get('user_id', '') or '').startswith(_AGENT_MSG_PREFIX) and not report_to_id:
+    # A one-shot session (a question a plugin asks and awaits) ends with its first final answer: a reply that
+    # arrived later would have no turn to land in, and the route resolved below would take it to the sender's
+    # human chat instead. So from such a session the reply is always awaited in this call, and never forwarded.
+    from_oneshot = is_oneshot_external_id(agent_context.get('user_id'))
+    if from_oneshot:
+        report_to_id, report_to_channel_id, session_id = None, None, ''
+    else:
+        report_to_id, report_to_channel_id, session_id = resolve_report_to_from_context(
+            agent_context, sender_id,
+        )
+    if not from_oneshot and (agent_context.get('user_id', '') or '').startswith(_AGENT_MSG_PREFIX) and not report_to_id:
         _logger.warning(
             "send_agent_message: no human session found for sender '%s'. "
             "Reply auto-forward will be skipped.",
@@ -482,11 +524,13 @@ def _exec_send_agent_message(args: dict, agent_context: dict) -> dict:
     }
     if session_id:
         metadata['session_id'] = session_id
+    if from_oneshot:
+        metadata['skip_auto_forward'] = True
 
     # Register synchronous internal waits before dispatch so an immediate reply
     # cannot beat the waiter into the registry. This option is intentionally not
     # exposed in the public tool schema.
-    wait_for_reply = bool(args.get('wait_for_reply', False))
+    wait_for_reply = from_oneshot or bool(args.get('wait_for_reply', False))
     wait_timeout = _WAIT_TIMEOUT_DEFAULT
     reply_queue = None
     if wait_for_reply:
@@ -579,8 +623,10 @@ def _exec_send_agent_message(args: dict, agent_context: dict) -> dict:
                 'waited_seconds': wait_timeout,
                 'tip': (
                     f"Wait timed out after {wait_timeout}s. "
-                    f"The reply from {target_agent.get('name', target_id)} will arrive "
-                    f"in your next turn automatically."
+                    + (f"No reply from {target_agent.get('name', target_id)} will reach this session later."
+                       if from_oneshot else
+                       f"The reply from {target_agent.get('name', target_id)} will arrive "
+                       f"in your next turn automatically.")
                 ),
             }
         except Exception as e:
@@ -760,6 +806,63 @@ def _exec_resolve_agent_approval(args: dict, agent_context: dict) -> dict:
 # ==================== Fire-and-Forget: auto-forward B's reply to A ====================
 
 
+def _lookup_human_session_id(
+    agent_id: str, external_user_id: str, channel_id: Optional[str],
+) -> Optional[str]:
+    """Read-only session lookup that never creates a session as a side effect."""
+    lookup = getattr(db, 'get_session_id', None)
+    if lookup is None:
+        return None
+    try:
+        return lookup(agent_id, external_user_id, channel_id)
+    except Exception:
+        _logger.debug(
+            "Auto-forward: human session lookup failed for '%s' (agent=%s).",
+            external_user_id, agent_id, exc_info=True,
+        )
+        return None
+
+
+def _has_live_user_escalation(
+    session_id: Optional[str], originating_agent_id: str,
+) -> bool:
+    """True only when persisted state proves a delivered, unexpired escalation.
+
+    Deliberately strict: anything other than a definite ``True`` (None, a
+    MagicMock in tests, a database without the helper) leaves the normal
+    auto-forward path untouched, so this guard can never swallow a reply by
+    accident.
+    """
+    if not session_id:
+        return False
+    probe = getattr(db, 'has_pending_user_escalation', None)
+    if probe is None:
+        return False
+    try:
+        pending = probe(session_id, originating_agent_id=originating_agent_id)
+    except Exception:
+        _logger.warning(
+            "Auto-forward: escalation probe failed for session '%s'.",
+            session_id, exc_info=True,
+        )
+        return False
+    return pending is True
+
+
+def _target_human_session_id(
+    meta_session_id: Optional[str],
+    report_to_id: str,
+    sender_id: str,
+    channel_id: Optional[str],
+) -> Optional[str]:
+    """Resolve the human session an auto-forward would land in, if any."""
+    if report_to_id.startswith(_AGENT_MSG_PREFIX):
+        return None  # Chained delegation: no human session is involved.
+    if meta_session_id:
+        return meta_session_id
+    return _lookup_human_session_id(sender_id, report_to_id, channel_id)
+
+
 def _on_final_answer(data: dict) -> None:
     """Event listener: when agent B finishes a turn in an inter-agent session,
     forward the reply to agent A's user session so A can relay it to the user."""
@@ -830,6 +933,17 @@ def _on_final_answer(data: dict) -> None:
                 reply_to_id, sender_id, agent_b_id,
             )
 
+    # A question that was asked in a session (not by an agent on someone's behalf) has no
+    # human route on purpose: the asker reads the answer from the waiter woken above, and
+    # the waiter must be woken first. So this is checked before the route is resolved.
+    if meta.get('skip_auto_forward'):
+        _logger.info(
+            "Auto-forward skip: skip_auto_forward set for '%s' in session '%s' "
+            "(the asker reads the answer itself).",
+            agent_b_id, session_id,
+        )
+        return
+
     report_to_id = meta.get('report_to_id')
     if not report_to_id:
         _logger.warning(
@@ -842,15 +956,29 @@ def _on_final_answer(data: dict) -> None:
     session_id_from_meta = meta.get('session_id')
     original_depth = meta.get('agent_message_depth', 0)
     subagent_user_direct = meta.get('subagent_user_direct', False)
-    skip_auto_forward = meta.get('skip_auto_forward', False)
 
-    if skip_auto_forward:
-        _logger.info(
-            "Auto-forward skip: skip_auto_forward set for '%s' in session '%s' "
-            "(sync explore — result already returned via tool output).",
-            agent_b_id, session_id,
-        )
-        return
+    # A reply routed back into another agent's session (chained delegation) has
+    # no human fallback: that session's external_user_id *is* the route. If the
+    # destination session no longer exists (e.g. a Privnt verification session
+    # reaped by its TTL), the forward below would create a fresh one with no
+    # flags, turning a read-only verification answer into a memory-eligible
+    # conversation. Mark such a forward as not-to-be-remembered. When the
+    # session does exist its own flags govern, so ordinary chains are unchanged.
+    save_memory = True
+    if report_to_id.startswith(_AGENT_MSG_PREFIX):
+        try:
+            # Sub-agents keep their sessions in the parent's chat DB.
+            _sender_db_id = sender_id
+            from backend.subagent_manager import subagent_manager
+            _sender_sub = subagent_manager.get(sender_id)
+            if _sender_sub:
+                _sender_db_id = _sender_sub.get('parent_id', sender_id)
+            save_memory = bool(db.get_session_id(
+                sender_id, report_to_id, report_to_channel_id,
+                db_agent_id=_sender_db_id,
+            ))
+        except Exception:
+            save_memory = True
 
     # Guard: if report_to_id would create a self-session (agent_b == sender extracted from
     # report_to_id), bail out. This catches any residual cases where report_to_id was set
@@ -860,6 +988,24 @@ def _on_final_answer(data: dict) -> None:
             "Auto-forward skip: report_to_id '%s' would create a self-session for '%s'. "
             "Possible cause: stale inter-agent report_to_id in message metadata.",
             report_to_id, agent_b_id,
+        )
+        return
+
+    # Guard: a live human escalation in the destination session owns the next
+    # inbound human reply. Forwarding A's answer there would make the runtime
+    # treat that forward as the human answer and echo A's own words back to the
+    # delegated agent as a fake reply. The escalation delivery already surfaced
+    # the human-facing question, so suppress this forward while the correlation
+    # is live. Decided purely from persisted row state — no timing heuristics.
+    target_session_id = _target_human_session_id(
+        session_id_from_meta, report_to_id, sender_id, report_to_channel_id,
+    )
+    if _has_live_user_escalation(target_session_id, sender_id):
+        _logger.info(
+            "Auto-forward skip: reply from '%s' in session '%s' suppressed — "
+            "a pending user escalation for '%s' owns the next human reply "
+            "(target_session=%s).",
+            agent_b_id, session_id, sender_id, target_session_id,
         )
         return
 
@@ -894,11 +1040,13 @@ def _on_final_answer(data: dict) -> None:
             channel_id=report_to_channel_id,
             dedup=False,
             trigger_llm=True,
+            save_memory=save_memory,
             metadata={
                 'agent_message': True,
                 'from_agent_id': agent_b_id,
                 'from_agent_name': agent_b_name,
                 'agent_reply': True,
+                'skip_escalation_consume': True,
                 'report_to_id': report_to_id,
                 'agent_message_depth': original_depth,
                 'reply_to_agent_id': agent_b_id,
@@ -1203,6 +1351,9 @@ def _cleanup_buckets() -> None:
     for key in list(_global_rate_limit_buckets.keys()):
         if not _global_rate_limit_buckets[key]:
             _global_rate_limit_buckets.pop(key, None)
+    now = time.time()
+    for key in [k for k, t in _duplicate_buckets.items() if now - t >= _DUPLICATE_WINDOW]:
+        _duplicate_buckets.pop(key, None)
     for key in list(_fanout_buckets.keys()):
         if not _fanout_buckets[key]:
             _fanout_buckets.pop(key, None)

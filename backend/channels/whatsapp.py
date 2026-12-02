@@ -13,6 +13,7 @@ import requests
 from typing import Dict, Any, Optional
 from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
 from backend.channels.whatsapp_dispatcher import WhatsAppOutboundDispatcher
+from backend.channels.text_utils import split_message as _split_message
 
 _logger = logging.getLogger(__name__)
 # Bridge (Node/Baileys) stdout is routed to logs/baileys.log via EVONIC_LOG_ROUTES
@@ -150,28 +151,6 @@ def _whatsapp_format(text: str) -> str:
     return text
 
 
-def _split_message(text: str, max_len: int = 4096) -> list:
-    """Split text into chunks within WhatsApp's message size limit."""
-    if len(text) <= max_len:
-        return [text]
-    chunks = []
-    while text:
-        if len(text) <= max_len:
-            chunks.append(text)
-            break
-        split_at = -1
-        for sep in ('\n\n', '\n', ' '):
-            pos = text.rfind(sep, 0, max_len)
-            if pos > 0:
-                split_at = pos
-                break
-        if split_at <= 0:
-            split_at = max_len
-        chunks.append(text[:split_at])
-        text = text[split_at:].lstrip('\n')
-    return chunks
-
-
 def _read_global_setting(key: str, default: str) -> str:
     """Read a WhatsApp safe-delivery setting from the global app_settings table."""
     try:
@@ -189,6 +168,18 @@ def _is_status_broadcast(sender: str, jid: str) -> bool:
 def _is_non_conversational_broadcast(sender: str, jid: str) -> bool:
     """Return whether an inbound payload is a Status or Channel broadcast."""
     return _is_status_broadcast(sender, jid) or jid.endswith('@newsletter')
+
+
+def _media_download_failed_text(payload: Dict[str, Any]) -> str:
+    """Placeholder text for an image/audio/video the bridge could not download.
+
+    Documents have their own placeholder; this keeps a captionless failed
+    download from being dropped as an empty message.
+    """
+    for kind in payload.get('media_download_failed') or []:
+        if kind in ('image', 'audio', 'video'):
+            return f"[{kind.capitalize()} download failed]"
+    return ''
 
 
 def _sanitize_attachment_filename(name: str) -> str:
@@ -256,7 +247,7 @@ def _human_size(size_bytes: int) -> str:
 def _format_attachment_marker(attachment_info: Dict[str, Any]) -> str:
     """Build the standard agent-readable attachment marker."""
     return (
-        f"[Attached: {attachment_info['original_filename']} "
+        f"[Attached: {attachment_info.get('original_filename') or attachment_info['filename']} "
         f"({attachment_info['mime_type']}, {_human_size(attachment_info['size_bytes'])}) "
         f"id={attachment_info['attachment_id']} path={attachment_info['file_path']}]"
     )
@@ -1096,6 +1087,9 @@ class WhatsAppChannel(BaseChannel):
         elif payload.get('document_download_failed') and not text:
             text = '[Document download failed]'
 
+        if not text:
+            text = _media_download_failed_text(payload)
+
         if location_data and not text:
             text = _format_location_text(location_data)
 
@@ -1149,9 +1143,14 @@ class WhatsAppChannel(BaseChannel):
 
         # Append the standard marker only after persistence succeeds. This keeps
         # paths and attachment IDs truthful and makes captionless PDFs usable.
-        if attachment_info and document:
-            marker = _format_attachment_marker(attachment_info)
-            final_text = f"{final_text}\n{marker}" if final_text else marker
+        if attachment_info:
+            try:
+                marker = _format_attachment_marker(attachment_info)
+            except Exception:
+                # A malformed attachment record must never swallow the message itself.
+                _logger.exception("WhatsApp attachment marker failed (session %s)", session_id)
+            else:
+                final_text = f"{final_text}\n{marker}" if final_text else marker
 
         if not db.is_session_bot_enabled(session_id, agent_id=agent_id):
             _logger.info("WhatsApp message stored only — bot disabled for session %s (sender=%s)",
@@ -1258,6 +1257,7 @@ class WhatsAppChannel(BaseChannel):
             return {
                 'attachment_id': attachment_id,
                 'filename': filename,
+                'original_filename': filename,
                 'mime_type': mime_type,
                 'size_bytes': len(image_bytes),
                 'is_image': True,
@@ -1318,6 +1318,7 @@ class WhatsAppChannel(BaseChannel):
             return {
                 'attachment_id': attachment_id,
                 'filename': filename,
+                'original_filename': filename,
                 'mime_type': mime_type,
                 'size_bytes': len(audio_bytes),
                 'file_path': file_path,
@@ -1406,6 +1407,9 @@ class WhatsAppChannel(BaseChannel):
         """Suppress intermediate agent output; WhatsApp delivers final responses only."""
         _logger.debug(
             "Suppressing WhatsApp intermediate output for channel %s", self.channel_id)
+
+    def sends_later(self) -> bool:
+        return bool(self._dispatcher)
 
     def send_message(self, external_user_id: str, text: str,
                      session_id: str = None):

@@ -42,7 +42,7 @@ The super agent's default system prompt lives in `defaults/super_agent_system_pr
 - `backend/tools/` — all tool implementations (bash, read_file, write_file, patch, etc.)
 - `backend/tools/registry.py` — tool registry; defines built-in tools and their factories
 - `backend/channels/` — channel adapters (Telegram, etc.)
-- `plugins/` — installable plugins (kanban, plugin_creator, auto_improver, etc.)
+- `plugins/` — installable plugins (kanban, plugin_creator, mcp_client, etc.)
 - `models/` — database layer: `db.py` (connection), `schema.py` (ORM models), `chat.py`, `chatlog.py` (per-agent SQLite)
 
 ### Agent State
@@ -106,7 +106,7 @@ falls back to SQLite FTS5 keyword search when evomem is unavailable.
 
 It follows an Extract → Deduplicate → Store → Retrieve pipeline:
 
-1. **Extract** — after conversation summarization, an LLM extracts salient facts (names, preferences, decisions, context) AND named entities + relationships (e.g. "Robin works_at Acme").
+1. **Extract** — after conversation summarization, an LLM extracts salient facts (names, preferences, decisions, context) AND named entities + relationships (e.g. "Alice works_at Acme").
 2. **Deduplicate** — new facts are compared against existing memories; duplicates are skipped, contradictions supersede the old fact (in both FTS5 and evomem).
 3. **Store** — facts become structured markdown pages (notes linked to entities via `[[wiki-links]]`); entities and typed edges build the knowledge graph. A dual-write to FTS5 is kept as a safety net.
 4. **Retrieve** — at the start of each turn, relevant memories are retrieved using the user's latest message and injected into the context under a `## Memory` heading.
@@ -199,6 +199,7 @@ Every agent is configured through a set of properties stored in the `agents` dat
 | `enabled`                       | Whether the agent processes messages                                    |
 | `is_super`                      | Whether this is the super admin agent                                   |
 | `vision_enabled`                | Whether the agent can process images                                   |
+| `ask_user_enabled`              | Whether the agent can ask the user multiple-choice questions (default on) |
 | `sandbox_enabled`               | Execute tools inside a Docker container (local workplaces only)          |
 | `safety_checker_enabled`        | Enable HMADS safety checking on bash/runpy tools                        |
 | `agent_messaging_enabled`       | Allow this agent to send messages to other agents                       |
@@ -211,8 +212,7 @@ Every agent is configured through a set of properties stored in the `agents` dat
 | `inject_agent_id` / `inject_datetime` | Add agent ID / current time to context                              |
 | `enable_agent_state`            | Activate plugin state handlers (kanban, etc.)                           |
 | `enable_cmp`                    | Enable Context Memory Path — session-path tracking for multi-task sessions |
-| `enable_atg`                    | Enable Atomic Task Graph — compile complex tasks into dependency graphs |
-| `always_execute`                | Force agent to stay in execute mode — disables plan mode while keeping CMP/ATG |
+| `always_execute`                | Force agent to stay in execute mode — disables plan mode while keeping CMP     |
 | `primary_channel_id`            | Primary communication channel for this agent                            |
 | `avatar_path`                   | Path to the agent's avatar image                                        |
 

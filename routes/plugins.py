@@ -85,6 +85,40 @@ def api_get_plugin(plugin_id):
     return jsonify(plugin)
 
 
+@plugins_bp.route('/api/plugins/<plugin_id>/tools/<tool_name>/test', methods=['POST'])
+def api_test_plugin_tool(plugin_id, tool_name):
+    """Run one of a plugin's tools for real with the given arguments, as an agent would call it.
+
+    ``agent_id`` is the agent the tool sees as its caller (default ``test``); a tool may refuse agents it does not serve.
+    """
+    plugin = plugin_manager.get_plugin(plugin_id)
+    if not plugin:
+        return jsonify({'error': 'Plugin not found'}), 404
+    declared = {t['name']: t for t in plugin.get('tools', [])}
+    if tool_name not in declared:
+        return jsonify({'error': f"Plugin '{plugin_id}' has no tool '{tool_name}'"}), 404
+    if not plugin.get('enabled'):
+        return jsonify({'error': 'Enable the plugin first: its tools only run while it is enabled.'}), 400
+
+    data = request.get_json(silent=True) or {}
+    args = data.get('args') or {}
+    if not isinstance(args, dict):
+        return jsonify({'error': 'args must be a JSON object'}), 400
+    agent_id = str(data.get('agent_id') or 'test').strip()
+
+    from backend.tools.registry import ToolRegistry
+    context = {
+        'id': agent_id, 'agent_id': agent_id, 'agent_name': agent_id,
+        'user_id': 'test_user', 'channel_id': None, 'session_id': 'test_session',
+        # The executor only runs tools that are assigned to the caller.
+        'assigned_tool_ids': [declared[tool_name]['id']],
+    }
+    try:
+        return jsonify({'result': ToolRegistry().get_real_executor(context)(tool_name, args)})
+    except Exception as e:
+        return jsonify({'error': str(e)})
+
+
 @plugins_bp.route('/api/plugins/upload', methods=['POST'])
 def api_upload_plugin():
     """Upload and install a plugin from a zip file."""
@@ -124,6 +158,50 @@ def api_upload_plugin():
         return jsonify({'success': True, 'plugin': result})
     finally:
         os.unlink(tmp_path)
+
+
+@plugins_bp.route('/api/plugins/<plugin_id>/update/preview', methods=['POST'])
+def api_update_preview(plugin_id):
+    """Stage a newer zip for an installed plugin and return the diff against the installed files."""
+    from backend.plugin_update import stage_update
+    if not re.match(r'^[a-zA-Z0-9_-]+$', plugin_id):
+        return jsonify({'error': 'Invalid plugin id'}), 400
+    file = request.files.get('file')
+    if not file or not file.filename or not file.filename.endswith('.zip'):
+        return jsonify({'error': 'File must be a .zip'}), 400
+    if request.content_length and request.content_length > MAX_UPLOAD_BYTES:
+        return jsonify({'error': f'Upload too large. Maximum is {MAX_UPLOAD_BYTES // 1024 // 1024} MB.'}), 413
+    with tempfile.NamedTemporaryFile(suffix='.zip', delete=False) as tmp:
+        file.save(tmp.name)
+        tmp_path = tmp.name
+    try:
+        result = stage_update(plugin_id, tmp_path, file.filename)
+    finally:
+        os.unlink(tmp_path)
+    if 'error' in result:
+        return jsonify(result), 400
+    return jsonify(result)
+
+
+@plugins_bp.route('/api/plugins/<plugin_id>/update/apply', methods=['POST'])
+def api_update_apply(plugin_id):
+    """Install a previously staged update."""
+    from backend.plugin_update import apply_update
+    token = (request.get_json(silent=True) or {}).get('token', '')
+    result = apply_update(plugin_id, token)
+    if 'error' in result:
+        return jsonify(result), 400
+    result.pop('_dir', None)
+    audit.log_plugin(user_id='admin', plugin_id=plugin_id, action='update', ip=request.remote_addr or '')
+    return jsonify({'success': True, 'plugin': result})
+
+
+@plugins_bp.route('/api/plugins/<plugin_id>/update/discard', methods=['POST'])
+def api_update_discard(plugin_id):
+    """Drop a staged update the user backed out of."""
+    from backend.plugin_update import discard_update
+    discard_update((request.get_json(silent=True) or {}).get('token', ''))
+    return jsonify({'success': True})
 
 
 @plugins_bp.route('/api/plugins/<plugin_id>/toggle', methods=['PUT'])
@@ -194,23 +272,31 @@ def api_export_plugin(plugin_id):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(plugin_dir):
-                # Skip __pycache__ directories
-                dirs[:] = [d for d in dirs if d != '__pycache__']
+                # Skip bulky/irrelevant directories
+                dirs[:] = [d for d in dirs if d not in ('__pycache__', '.git', 'node_modules')]
 
                 for filename in files:
-                    # Skip .pyc files (compiled bytecode) and dot-files (VCS/editor artifacts)
-                    if filename.endswith('.pyc') or filename.startswith('.'):
+                    # Skip .pyc files (compiled bytecode), .log files and dot-files (VCS/editor artifacts)
+                    if filename.endswith(('.pyc', '.log')) or filename.startswith('.'):
                         continue
                     file_path = os.path.join(root, filename)
                     arcname = os.path.relpath(file_path, plugin_dir)
                     zf.write(file_path, arcname)
+
+        try:
+            with open(manifest_path, encoding='utf-8') as f:
+                version = str(json.load(f).get('version') or '').strip()
+        except (OSError, ValueError):
+            version = ''
+        version = re.sub(r'[^a-zA-Z0-9._+-]', '_', version)
+        download_name = f'{plugin_id}-{version}.zip' if version else f'{plugin_id}.zip'
 
         buf.seek(0)
         return send_file(
             buf,
             mimetype='application/zip',
             as_attachment=True,
-            download_name=f'{plugin_id}.zip',
+            download_name=download_name,
         )
 
     except PermissionError:
@@ -246,3 +332,55 @@ def api_set_agent_plugin_settings(agent_id, plugin_id):
     if 'error' in result:
         return jsonify(result), 400
     return jsonify(result)
+
+
+# ── Navbar: plugin pages live under the Plugins dropdown unless pinned ──
+
+NAV_PINS_KEY = 'nav.pinned_plugin_items'
+
+
+def get_nav_pins() -> list:
+    """Paths of plugin nav items pinned as top-level navbar links."""
+    from models.db import db
+    try:
+        pins = json.loads(db.get_setting(NAV_PINS_KEY) or '[]')
+    except ValueError:
+        return []
+    return [p for p in pins if isinstance(p, str)] if isinstance(pins, list) else []
+
+
+def build_plugin_nav(items: list, current_path: str) -> dict:
+    """Split plugin nav items into pinned links and dropdown groups per plugin.
+
+    ``menu_active`` marks the Plugins dropdown as the current section when the
+    page is /plugins or an unpinned plugin page (pinned pages highlight their
+    own top-level link instead).
+    """
+    pins = set(get_nav_pins())
+    pinned, groups = [], {}
+    menu_active = current_path.startswith('/plugins')
+    for item in items:
+        item = {**item, 'pinned': item['path'] in pins,
+                'current': bool(item['path']) and current_path.startswith(item['path'])}
+        if item['pinned']:
+            pinned.append(item)
+        elif item['current']:
+            menu_active = True
+        group = groups.setdefault(item['plugin_id'], {'name': item['plugin_name'], 'items': []})
+        group['items'].append(item)
+    return {'pinned': pinned, 'groups': list(groups.values()), 'menu_active': menu_active}
+
+
+@plugins_bp.route('/api/plugins/nav-pins', methods=['PUT'])
+def api_set_nav_pin():
+    """Pin or unpin a plugin page as a top-level navbar link."""
+    from models.db import db
+    data = request.get_json(silent=True) or {}
+    path = data.get('path')
+    if path not in {i['path'] for i in plugin_manager.get_nav_items()}:
+        return jsonify({'error': 'Unknown plugin navigation item'}), 400
+    pins = [p for p in get_nav_pins() if p != path]
+    if data.get('pinned'):
+        pins.append(path)
+    db.set_setting(NAV_PINS_KEY, json.dumps(pins))
+    return jsonify({'success': True, 'pinned': pins})

@@ -9,6 +9,7 @@ from typing import Dict, Any
 from flask import Blueprint, render_template, jsonify, request, Response, stream_with_context
 
 from backend.audit_logger import audit
+from backend import default_model_chain as _default_chain
 import config
 from models.boolean import FALSE_VALUES, TRUE_VALUES
 from models.db import db
@@ -50,22 +51,18 @@ def _coerce_boolean(value: Any) -> bool:
 
 
 def _decim_settings_public(settings) -> Dict[str, Any]:
-    """Serialize provider-neutral Decim Safety settings (never transport data).
-
-    ``provider_endpoint`` is plain configuration and is returned verbatim so the
-    admin surface can display and edit it.
-    """
+    """Serialize provider-neutral Decim Safety settings (never transport data)."""
     return {
         'enabled': settings.enabled,
         'mode': settings.mode,
-        'provider': settings.provider,
-        'provider_endpoint': getattr(settings, 'provider_endpoint', '') or '',
+        'model_id': settings.model_id,
         'request_timeout_ms': settings.request_timeout_ms,
         'minimum_confidence': settings.minimum_confidence,
         'max_payload_chars': settings.max_payload_chars,
         'circuit_breaker_failures': settings.circuit_breaker_failures,
         'circuit_breaker_cooldown_seconds': settings.circuit_breaker_cooldown_seconds,
         'record_enforce_events': settings.record_enforce_events,
+        'hmads_floor': getattr(settings, 'hmads_floor', False),
         'retention_days': settings.retention_days,
     }
 
@@ -326,7 +323,6 @@ def api_list_tools():
             return jsonify({'error': 'Agent not found'}), 404
         agent_context = {
             'id': agent['id'],
-            'enable_atg': bool(agent.get('enable_atg')) and bool(agent.get('enable_agent_state')),
             'enable_cmp': bool(agent.get('enable_cmp')) and bool(agent.get('enable_agent_state')),
             'always_execute': bool(agent.get('always_execute')),
             'workplace_switch_enabled': bool(agent.get('workplace_switch_enabled')),
@@ -648,6 +644,43 @@ def api_two_factor_auth():
     })
 
 
+def _evonet_join_token():
+    """Return the global Evonet join token, generating it on first use."""
+    import secrets
+    token = db.get_setting('evonet_join_token', '')
+    if not token:
+        token = 'ejt_' + secrets.token_urlsafe(32)
+        db.set_setting('evonet_join_token', token)
+    return token
+
+
+@settings_bp.route('/api/settings/evonet-join', methods=['GET', 'PUT'])
+def api_evonet_join():
+    """Get or toggle Evonet auto-register (join token) enrollment."""
+    if request.method == 'PUT':
+        data = request.get_json(silent=True) or {}
+        enabled = '1' if data.get('enabled', False) else '0'
+        old_val = db.get_setting('evonet_join_enabled', '0')
+        db.set_setting('evonet_join_enabled', enabled)
+        _audit_setting_change('evonet_join_enabled', old_val, enabled)
+        return jsonify({'success': True, 'enabled': enabled == '1'})
+    return jsonify({
+        'enabled': db.get_setting('evonet_join_enabled', '0') == '1',
+        'token': _evonet_join_token(),
+        'server_url': request.host_url.rstrip('/'),
+    })
+
+
+@settings_bp.route('/api/settings/evonet-join/regenerate', methods=['POST'])
+def api_evonet_join_regenerate():
+    """Rotate the join token. Already-enrolled workplaces keep working."""
+    import secrets
+    token = 'ejt_' + secrets.token_urlsafe(32)
+    db.set_setting('evonet_join_token', token)
+    _audit_setting_change('evonet_join_token', 'previous', 'regenerated')
+    return jsonify({'success': True, 'token': token})
+
+
 @settings_bp.route('/api/settings/public-history', methods=['GET', 'PUT'])
 def api_public_history():
     """Get or set the public history page toggle."""
@@ -695,33 +728,42 @@ def api_root_fs_scan_guard():
 def api_decim_safety_settings():
     """Read or update Decim Safety settings.
 
-    ``provider_endpoint`` is plain configuration: GET returns it verbatim and a
-    PUT replaces it with the submitted value (an empty string clears it).
+    ``model_id`` must reference an enabled decision model whose provider speaks
+    a protocol DMSS supports; an empty string clears the selection.
     """
+    from models.db import db
     from backend.tools.lib.decim_safety import (
-        load_decim_settings, validate_decim_settings, save_decim_settings,
+        DMSS_ADAPTER_KEYS, load_decim_settings, validate_decim_settings, save_decim_settings,
     )
 
     if request.method == 'PUT':
         data = request.get_json() or {}
         current = load_decim_settings()
-        endpoint = current.provider_endpoint
-        if 'provider_endpoint' in data:
-            submitted = data.get('provider_endpoint')
+        model_id = current.model_id
+        if 'model_id' in data:
+            submitted = data.get('model_id')
             if not isinstance(submitted, str):
-                return jsonify({'success': False, 'error': 'provider_endpoint must be a string'}), 400
-            endpoint = submitted.strip()
+                return jsonify({'success': False, 'error': 'model_id must be a string'}), 400
+            model_id = submitted.strip()
+            if model_id:
+                model = db.get_model_by_id(model_id)
+                if not model or model.get('type') != 'decision':
+                    return jsonify({'success': False, 'error': 'model_id must reference a decision model'}), 400
+                route = db.resolve_model_route(model['id'])
+                if route is None or route.provider.adapter_key.value not in DMSS_ADAPTER_KEYS:
+                    return jsonify({'success': False, 'error': "the model's provider must use a protocol DMSS supports"}), 400
+                model_id = model['id']
         merged = {
             'enabled': data.get('enabled', current.enabled),
             'mode': data.get('mode', current.mode),
-            'provider': data.get('provider', current.provider),
-            'provider_endpoint': endpoint,
+            'model_id': model_id,
             'request_timeout_ms': data.get('request_timeout_ms', current.request_timeout_ms),
             'minimum_confidence': data.get('minimum_confidence', current.minimum_confidence),
             'max_payload_chars': data.get('max_payload_chars', current.max_payload_chars),
             'circuit_breaker_failures': data.get('circuit_breaker_failures', current.circuit_breaker_failures),
             'circuit_breaker_cooldown_seconds': data.get('circuit_breaker_cooldown_seconds', current.circuit_breaker_cooldown_seconds),
             'record_enforce_events': data.get('record_enforce_events', current.record_enforce_events),
+            'hmads_floor': data.get('hmads_floor', getattr(current, 'hmads_floor', False)),
             'retention_days': data.get('retention_days', current.retention_days),
         }
         try:
@@ -980,6 +1022,8 @@ def api_set_default_model():
     model = db.get_model_by_id(model_id)
     if not model:
         return jsonify({'success': False, 'error': 'Model not found'}), 404
+    if model.get('type') == 'decision':
+        return jsonify({'success': False, 'error': 'a decision model cannot be the default chat model'}), 400
     
     try:
         old_model = db.get_default_model()
@@ -1017,10 +1061,14 @@ def api_get_general_settings():
         'agent_sidebar_limit': int(db.get_setting('agent_sidebar_limit', str(config.AGENT_SIDEBAR_LIMIT))),
         'theme': db.get_setting('theme', 'system'),
         'default_model_fallback_id': db.get_setting('default_model_fallback_id', ''),
+        'default_model_fallback_ids': _default_chain.get_fallback_ids(db),
+        'default_model_fallback_max': _default_chain.MAX_DEFAULT_FALLBACKS,
         'vision_model_id': db.get_setting('vision_model_id', ''),
         'vision_fallback_model_id': db.get_setting('vision_fallback_model_id', ''),
         'vision_fallback_model_2_id': db.get_setting('vision_fallback_model_2_id', ''),
+        'vision_fallback_model_ids': _default_chain.VISION_CHAIN.get_ids(db),
         'kb_organizer_model_id': db.get_setting('kb_organizer_model_id', ''),
+        'kb_organizer_fallback_model_ids': _default_chain.KB_ORGANIZER_CHAIN.get_ids(db),
         'kb_organizer_nightly_time': db.get_setting(
             'kb_organizer_nightly_time',
             os.getenv('EVOMEM_KB_ORGANIZER_NIGHTLY_TIME', '03:00'),
@@ -1248,7 +1296,9 @@ def api_batch_save():
         model_id = settings['default_model_id']
         if model_id:
             model = db.get_model_by_id(model_id)
-            if model:
+            if model and model.get('type') == 'decision':
+                errors.append('default_model_id: a decision model cannot be the default chat model')
+            elif model:
                 with db._connect() as conn:
                     conn.execute("UPDATE llm_models SET is_default = 0")
                     conn.execute("UPDATE llm_models SET is_default = 1 WHERE id = ?", (model['id'],))
@@ -1257,27 +1307,109 @@ def api_batch_save():
             else:
                 errors.append('default_model_id: Model not found')
 
-    # Global default-model fallback. An empty value disables the fallback.
-    if 'default_model_fallback_id' in settings:
-        model_id = settings['default_model_fallback_id'] or ''
-        if model_id:
-            model = db.get_model_by_id(model_id)
-            if model:
-                db.set_setting('default_model_fallback_id', model['id'])
-                results['default_model_fallback_id'] = model['id']
-            else:
-                errors.append('default_model_fallback_id: Model not found')
+    # Global default-model fallback chain. The list form replaces the chain;
+    # the legacy single key sets a one-entry chain. Empty disables fallback.
+    if 'default_model_fallback_ids' in settings or 'default_model_fallback_id' in settings:
+        key = ('default_model_fallback_ids' if 'default_model_fallback_ids' in settings
+               else 'default_model_fallback_id')
+        raw = settings[key]
+        if key == 'default_model_fallback_id':
+            raw = [raw] if raw else []
+        if not isinstance(raw, list):
+            errors.append(f'{key}: must be a list of model ids')
         else:
-            db.set_setting('default_model_fallback_id', '')
-            results['default_model_fallback_id'] = ''
+            requested = [str(v).strip() for v in raw if str(v or '').strip()]
+            default_id = results.get('default_model_id') or (db.get_default_model() or {}).get('id')
+            chain_errors = []
+            if len(requested) > _default_chain.MAX_DEFAULT_FALLBACKS:
+                chain_errors.append(
+                    f'at most {_default_chain.MAX_DEFAULT_FALLBACKS} fallback models are allowed')
+            if len(set(requested)) != len(requested):
+                chain_errors.append('each fallback model can appear only once')
+            resolved = []
+            for model_id in requested:
+                model = db.get_model_by_id(model_id)
+                if not model:
+                    chain_errors.append('Model not found' if key == 'default_model_fallback_id'
+                                        else f'Model not found: {model_id}')
+                elif model.get('type') == 'decision':
+                    chain_errors.append(f'{model.get("name") or model_id} is a decision model')
+                elif default_id and model['id'] == default_id:
+                    chain_errors.append('a fallback must differ from the main model')
+                else:
+                    resolved.append(model['id'])
+            if chain_errors:
+                errors.append(f'{key}: ' + '; '.join(chain_errors))
+            else:
+                old_ids = _default_chain.get_fallback_ids(db)
+                saved = _default_chain.save_fallback_ids(db, resolved)
+                if saved != old_ids:
+                    _audit_setting_change('default_model_fallback_ids',
+                                          ','.join(old_ids), ','.join(saved))
+                results[key] = saved if key == 'default_model_fallback_ids' else (
+                    saved[0] if saved else '')
 
-    # Vision routing chain (primary + two fallbacks)
+    # Vision routing chain: primary + up to MAX_DEFAULT_FALLBACKS fallbacks.
+    # The list form saves the primary and the whole chain together; the
+    # legacy per-slot keys still work and update the first two entries.
+    if 'vision_fallback_model_ids' in settings:
+        raw = settings['vision_fallback_model_ids']
+        primary_id = settings.get('vision_model_id', db.get_setting('vision_model_id', '')) or ''
+        chain_errors = []
+        if not isinstance(raw, list):
+            chain_errors.append('must be a list of model ids')
+            raw = []
+        requested = [str(v).strip() for v in raw if str(v or '').strip()]
+        if len(requested) > _default_chain.MAX_DEFAULT_FALLBACKS:
+            chain_errors.append(
+                f'at most {_default_chain.MAX_DEFAULT_FALLBACKS} fallback models are allowed')
+        if len(set(requested)) != len(requested):
+            chain_errors.append('each fallback model can appear only once')
+        if primary_id and primary_id in requested:
+            chain_errors.append('a fallback must differ from the primary model')
+        resolved = []
+        for model_id in requested:
+            model = db.get_model_by_id(model_id)
+            if not model:
+                chain_errors.append(f'Model not found: {model_id}')
+            elif not model.get('vision_supported'):
+                chain_errors.append(f'{model.get("name") or model_id} does not support vision')
+            else:
+                resolved.append(model['id'])
+        primary_error = None
+        if 'vision_model_id' in settings and primary_id:
+            model = db.get_model_by_id(primary_id)
+            if not model:
+                primary_error = 'vision_model_id: Model not found'
+            elif not model.get('vision_supported'):
+                primary_error = 'vision_model_id: Model does not support vision'
+        if chain_errors or primary_error:
+            if primary_error:
+                errors.append(primary_error)
+            if chain_errors:
+                errors.append('vision_fallback_model_ids: ' + '; '.join(chain_errors))
+        else:
+            if 'vision_model_id' in settings:
+                db.set_setting('vision_model_id', primary_id)
+                results['vision_model_id'] = primary_id
+            old_ids = _default_chain.VISION_CHAIN.get_ids(db)
+            saved = _default_chain.VISION_CHAIN.save_ids(db, resolved)
+            if saved != old_ids:
+                _audit_setting_change('vision_fallback_model_ids',
+                                      ','.join(old_ids), ','.join(saved))
+            results['vision_fallback_model_ids'] = saved
+        settings = {k: v for k, v in settings.items()
+                    if k not in ('vision_model_id', 'vision_fallback_model_id',
+                                 'vision_fallback_model_2_id')}
+
+    # Legacy vision keys (primary + first two fallbacks)
     vision_setting_keys = (
         'vision_model_id',
         'vision_fallback_model_id',
         'vision_fallback_model_2_id',
     )
     if any(key in settings for key in vision_setting_keys):
+        _vision_chain_before = _default_chain.VISION_CHAIN.get_ids(db)
         vision_ids = {
             key: settings.get(key, db.get_setting(key, ''))
             for key in vision_setting_keys
@@ -1305,6 +1437,12 @@ def api_batch_save():
             else:
                 db.set_setting(key, '')
                 results[key] = ''
+        if any(k in results for k in vision_setting_keys[1:]):
+            # Keep the list in step: slots 1-2 come from the legacy keys.
+            _default_chain.VISION_CHAIN.save_ids(db, [
+                db.get_setting('vision_fallback_model_id', ''),
+                db.get_setting('vision_fallback_model_2_id', ''),
+            ] + _vision_chain_before[2:])
 
     # KB Organizer Model — global default for the KB organizer background sub-agent
     if 'kb_organizer_model_id' in settings:
@@ -1320,6 +1458,39 @@ def api_batch_save():
             # Allow clearing the setting (falls back to env / agent default)
             db.set_setting('kb_organizer_model_id', '')
             results['kb_organizer_model_id'] = ''
+
+    # KB Organizer fallback chain — tried in order when the organizer model fails.
+    if 'kb_organizer_fallback_model_ids' in settings:
+        raw = settings['kb_organizer_fallback_model_ids']
+        primary_id = db.get_setting('kb_organizer_model_id', '') or ''
+        chain_errors = []
+        if not isinstance(raw, list):
+            chain_errors.append('must be a list of model ids')
+            raw = []
+        requested = [str(v).strip() for v in raw if str(v or '').strip()]
+        if len(requested) > _default_chain.MAX_DEFAULT_FALLBACKS:
+            chain_errors.append(
+                f'at most {_default_chain.MAX_DEFAULT_FALLBACKS} fallback models are allowed')
+        if len(set(requested)) != len(requested):
+            chain_errors.append('each fallback model can appear only once')
+        if primary_id and primary_id in requested:
+            chain_errors.append('a fallback must differ from the organizer model')
+        resolved = []
+        for model_id in requested:
+            model = db.get_model_by_id(model_id)
+            if not model:
+                chain_errors.append(f'Model not found: {model_id}')
+            else:
+                resolved.append(model['id'])
+        if chain_errors:
+            errors.append('kb_organizer_fallback_model_ids: ' + '; '.join(chain_errors))
+        else:
+            old_ids = _default_chain.KB_ORGANIZER_CHAIN.get_ids(db)
+            saved = _default_chain.KB_ORGANIZER_CHAIN.save_ids(db, resolved)
+            if saved != old_ids:
+                _audit_setting_change('kb_organizer_fallback_model_ids',
+                                      ','.join(old_ids), ','.join(saved))
+            results['kb_organizer_fallback_model_ids'] = saved
 
     # KB Organizer nightly schedule — global time for the Vault Janitor.
     if 'kb_organizer_nightly_time' in settings:

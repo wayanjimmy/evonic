@@ -8,31 +8,9 @@ import time
 import threading
 from typing import Dict, Any, Optional, Tuple
 from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.text_utils import sanitize_filename as _sanitize_filename, human_size as _human_size
 
 _logger = logging.getLogger(__name__)
-
-
-def _sanitize_filename(name: str) -> str:
-    """Sanitize a filename to a safe ASCII slug, max 120 chars."""
-    if not name:
-        return 'file'
-    cleaned = re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120]
-    return cleaned or 'file'
-
-
-def _human_size(size_bytes: Optional[int]) -> str:
-    """Render a byte count as a human-friendly string."""
-    if size_bytes is None or size_bytes < 0:
-        return '0B'
-    units = ['B', 'KB', 'MB', 'GB']
-    n = float(size_bytes)
-    for unit in units:
-        if n < 1024 or unit == units[-1]:
-            if unit == 'B':
-                return f"{int(n)}{unit}"
-            return f"{n:.1f}{unit}"
-        n /= 1024
-    return f"{int(size_bytes)}B"
 
 
 _TG_FILE_TYPE_DEFAULT_MIME = {
@@ -403,6 +381,59 @@ def _split_message(text: str, max_len: int = 4050) -> list:
     return chunks
 
 
+def _ask_user_view(question_id: str, prompt: dict):
+    """Text and inline keyboard for the current step of an ask_user prompt.
+
+    ``prompt`` holds ``questions``, ``step`` and ``answers`` (one
+    ``{"selected": [...], "other": None}`` per question). Callback data stays
+    within Telegram's 64-byte limit: ``aq:<question_id>:<action>[:<q>[:<o>]]``.
+    """
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    questions, step = prompt['questions'], prompt['step']
+    q = questions[step]
+    selected = prompt['answers'][step]['selected']
+    counter = f" ({step + 1}/{len(questions)})" if len(questions) > 1 else ''
+    lines = [f"\u2753 {q['header']}{counter}", q['question'], '']
+    rows = []
+    for oi, opt in enumerate(q['options']):
+        star = ' \u2b50 recommended' if opt.get('recommended') else ''
+        lines.append(f"{oi + 1}. {opt['label']}{star}")
+        if opt.get('description'):
+            lines.append(f"   {opt['description']}")
+        check = '\u2705 ' if q['multiSelect'] and opt['label'] in selected else ''
+        rows.append([InlineKeyboardButton(
+            f"{check}{oi + 1}. {opt['label']}", callback_data=f"aq:{question_id}:o:{step}:{oi}")])
+    lines.append('')
+    if q['multiSelect']:
+        lines.append('Select one or more options, then tap Done. Or type a message to answer in your own words.')
+        rows.append([InlineKeyboardButton('Done', callback_data=f"aq:{question_id}:d:{step}")])
+    else:
+        lines.append('Tap an option, or type a message to answer in your own words.')
+    rows.append([InlineKeyboardButton('Cancel', callback_data=f"aq:{question_id}:x")])
+    return '\n'.join(lines), InlineKeyboardMarkup(rows)
+
+
+def _actions_keyboard(actions: list):
+    """Inline keyboard for channel actions: up to three buttons per row."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from backend.channel_actions import encode_action
+    buttons = [InlineKeyboardButton(a['label'], callback_data=encode_action(a)) for a in actions]
+    return InlineKeyboardMarkup([buttons[i:i + 3] for i in range(0, len(buttons), 3)])
+
+
+def _ask_user_summary(answers: list) -> str:
+    return 'Answered:\n' + '\n'.join(f"{a['header']}: {a['answer']}" for a in answers)
+
+
+# How an ask_user prompt's message reads once the question stops waiting
+# for a reason other than an answer.
+_ASK_USER_CLOSED_TEXT = {
+    'dismissed': 'Closed without answering.',
+    'replied_in_chat': 'Answered in chat.',
+    'cancelled': 'Stopped before answering.',
+}
+
+
 class TelegramChannel(BaseChannel):
     def __init__(self, channel_id: str, agent_id: str, config: Dict[str, Any]):
         super().__init__(channel_id, agent_id, config)
@@ -411,6 +442,8 @@ class TelegramChannel(BaseChannel):
         self._loop = None  # the event loop owned by the polling thread
         self._approval_required_handler = None
         self._approval_resolved_handler = None
+        self._ask_user_required_handler = None
+        self._ask_user_resolved_handler = None
 
     @staticmethod
     def get_channel_type() -> str:
@@ -704,14 +737,123 @@ class TelegramChannel(BaseChannel):
             handle_message,
         ))
 
-        # Inline keyboard callback for approval decisions
+        # Inline keyboard callback for approval decisions and ask_user prompts
         from telegram.ext import CallbackQueryHandler
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+        _ask_user_prompts: dict = {}  # question_id -> {chat_id, message_id, questions, step, answers}
+
+        async def _edit_query_text(query, text):
+            try:
+                await query.edit_message_text(text)
+            except Exception:
+                pass
+
+        async def handle_ask_user_callback(query, raw):
+            parts = raw.split(':')
+            question_id = parts[1] if len(parts) >= 3 else ''
+            prompt = _ask_user_prompts.get(question_id)
+            if prompt is None:
+                await query.answer()
+                await _edit_query_text(query, 'This question is no longer open.')
+                return
+            from backend.ask_user_store import question_registry
+            action = parts[2]
+            if action == 'x':
+                # Pop before resolving so the ask_user_resolved handler skips its edit.
+                _ask_user_prompts.pop(question_id, None)
+                await query.answer()
+                _, error = question_registry.dismiss(question_id)
+                await _edit_query_text(
+                    query, 'This question is no longer open.' if error else _ASK_USER_CLOSED_TEXT['dismissed'])
+                return
+            try:
+                step = int(parts[3])
+            except (IndexError, ValueError):
+                await query.answer()
+                return
+            if step != prompt['step']:
+                await query.answer()  # a tap on an earlier step's buttons
+                return
+            q = prompt['questions'][step]
+            selected = prompt['answers'][step]['selected']
+            if action == 'o':
+                try:
+                    label = q['options'][int(parts[4])]['label']
+                except (IndexError, ValueError):
+                    await query.answer()
+                    return
+                if q['multiSelect']:
+                    if label in selected:
+                        selected.remove(label)
+                    else:
+                        selected.append(label)
+                    await query.answer()
+                    _, keyboard = _ask_user_view(question_id, prompt)
+                    try:
+                        await query.edit_message_reply_markup(reply_markup=keyboard)
+                    except Exception:
+                        pass
+                    return
+                selected[:] = [label]
+            elif action == 'd':
+                if not selected:
+                    await query.answer('Pick at least one option.')
+                    return
+            else:
+                await query.answer()
+                return
+            await query.answer()
+            prompt['step'] += 1
+            if prompt['step'] < len(prompt['questions']):
+                text, keyboard = _ask_user_view(question_id, prompt)
+                try:
+                    await query.edit_message_text(text, reply_markup=keyboard)
+                except Exception:
+                    pass
+                return
+            _ask_user_prompts.pop(question_id, None)
+            pending, error = question_registry.answer(question_id, prompt['answers'])
+            await _edit_query_text(
+                query, 'This question is no longer open.' if error else _ask_user_summary(pending.answers))
+
+        async def handle_channel_action_callback(query, raw):
+            import asyncio
+            from backend.channel_actions import (
+                UNAVAILABLE_TEXT, decode_action, dispatch_channel_action,
+            )
+            decoded = decode_action(raw)
+            if decoded is None:
+                await query.answer()
+                return
+            namespace, payload = decoded
+            message = query.message
+            action_context = {
+                'channel_type': 'telegram',
+                'channel_id': channel_id,
+                'agent_id': agent_id,
+                'external_user_id': str(message.chat_id) if message else '',
+                'actor_id': str(query.from_user.id) if query.from_user else '',
+                'source': 'button',
+            }
+            ack = await asyncio.to_thread(dispatch_channel_action, namespace, payload, action_context)
+            await query.answer()
+            if not ack or message is None:
+                return
+            original = message.text or ''
+            text = ack if ack == UNAVAILABLE_TEXT and not original else f"{original}\n\n{ack}"
+            await _edit_query_text(query, text)
+
         async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             query = update.callback_query
-            await query.answer()
             raw = query.data or ''
+            if raw.startswith('aq:'):
+                await handle_ask_user_callback(query, raw)
+                return
+            if raw.startswith('act:'):
+                await handle_channel_action_callback(query, raw)
+                return
+            await query.answer()
             parts = raw.split(':', 1)
             if len(parts) != 2 or parts[0] not in ('approve', 'reject'):
                 return
@@ -839,6 +981,55 @@ class TelegramChannel(BaseChannel):
         self._llm_thinking_handler = _on_llm_thinking
         event_stream.on('llm_thinking', _on_llm_thinking)
 
+        # EventStream listeners: show ask_user questions as inline-keyboard buttons
+        def _on_ask_user_required(data):
+            if data.get('channel_id') != channel_id:
+                return
+            user_id = data.get('external_user_id')
+            question_id = data.get('question_id')
+            questions = data.get('questions') or []
+            if not user_id or not question_id or not questions:
+                return
+            prompt = {
+                'chat_id': int(user_id), 'message_id': None, 'questions': questions, 'step': 0,
+                'answers': [{'selected': [], 'other': None} for _ in questions],
+            }
+            _ask_user_prompts[question_id] = prompt
+            text, keyboard = _ask_user_view(question_id, prompt)
+            try:
+                sent_msg = self._run_async(
+                    self._app.bot.send_message(chat_id=int(user_id), text=text, reply_markup=keyboard)
+                )
+                prompt['message_id'] = sent_msg.message_id
+            except Exception as e:
+                _ask_user_prompts.pop(question_id, None)
+                _logger.error("Failed to send ask_user prompt: %s", e)
+
+        def _on_ask_user_resolved(data):
+            if data.get('channel_id') != channel_id:
+                return
+            prompt = _ask_user_prompts.pop(data.get('question_id'), None)
+            if not prompt or not prompt['message_id']:
+                return
+            status = data.get('status')
+            if status == 'answered' and data.get('answers'):
+                text = _ask_user_summary(data['answers'])
+            else:
+                text = _ASK_USER_CLOSED_TEXT.get(status, 'This question is no longer open.')
+            try:
+                self._run_async(
+                    self._app.bot.edit_message_text(
+                        chat_id=prompt['chat_id'], message_id=prompt['message_id'], text=text
+                    )
+                )
+            except Exception:
+                pass
+
+        self._ask_user_required_handler = _on_ask_user_required
+        self._ask_user_resolved_handler = _on_ask_user_resolved
+        event_stream.on('ask_user_required', _on_ask_user_required)
+        event_stream.on('ask_user_resolved', _on_ask_user_resolved)
+
         def run_polling():
             import asyncio
             loop = asyncio.new_event_loop()
@@ -884,6 +1075,10 @@ class TelegramChannel(BaseChannel):
             event_stream.off('approval_resolved', self._approval_resolved_handler)
         if self._llm_thinking_handler:
             event_stream.off('llm_thinking', self._llm_thinking_handler)
+        if self._ask_user_required_handler:
+            event_stream.off('ask_user_required', self._ask_user_required_handler)
+        if self._ask_user_resolved_handler:
+            event_stream.off('ask_user_resolved', self._ask_user_resolved_handler)
         import asyncio
         loop = self._loop
         if loop and loop.is_running():
@@ -915,10 +1110,48 @@ class TelegramChannel(BaseChannel):
 
     def _do_send(self, external_user_id: str, text: str):
         if not self._app:
-            return
+            raise RuntimeError('the Telegram bot is not connected')
         text = _strip_markdown(text)
         for chunk in _split_message(text):
             self._run_async(self._app.bot.send_message(chat_id=external_user_id, text=chunk))
+        from backend.event_stream import event_stream
+        event_stream.emit('message_sent', {
+            'channel_type': 'telegram',
+            'channel_id': self.channel_id,
+            'external_user_id': external_user_id,
+            'message': text,
+        })
+
+    def send_message_with_actions(self, external_user_id: str, text: str,
+                                  actions: list, session_id: str = None):
+        """Send a message with actions as an inline keyboard on its last chunk."""
+        from backend.channel_actions import normalize_actions
+        actions = normalize_actions(actions)
+        if not actions:
+            self.send_message(external_user_id, text, session_id=session_id)
+            return
+        if not self._app:
+            self._store_send_error(external_user_id, 'the Telegram bot is not connected')
+            return
+        with self._buf_lock:
+            pending = self._buf.pop(external_user_id, None)
+            old = self._buf_timers.pop(external_user_id, None)
+            if old:
+                old.cancel()
+        if pending:
+            text = pending + "\n\n" + text
+        text = _strip_markdown(text)
+        chunks = _split_message(text)
+        keyboard = _actions_keyboard(actions)
+        try:
+            for i, chunk in enumerate(chunks):
+                markup = keyboard if i == len(chunks) - 1 else None
+                self._run_async(self._app.bot.send_message(
+                    chat_id=external_user_id, text=chunk, reply_markup=markup))
+            self._last_sent[external_user_id] = time.time()
+        except Exception as e:
+            self._store_send_failure(external_user_id, e)
+            return
         from backend.event_stream import event_stream
         event_stream.emit('message_sent', {
             'channel_type': 'telegram',
